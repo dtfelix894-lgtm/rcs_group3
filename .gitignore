@@ -4,7 +4,9 @@ config/config.py
 
 # 数据文件
 *.csv
-data/*.csv
+*.gz
+data/raw/
+data/cleaned/
 
 # Python
 __pycache__/

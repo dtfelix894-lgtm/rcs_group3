@@ -18,8 +18,8 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(ROOT_DIR, "data")
 STATIC_DIR = os.path.join(ROOT_DIR, "static")
 
-PRODUCTS_CSV = os.getenv("PRODUCTS_CSV", os.path.join(DATA_DIR, "clean_products.csv"))
-RATINGS_CSV = os.getenv("RATINGS_CSV", os.path.join(DATA_DIR, "clean_ratings.csv"))
+PRODUCTS_CSV = os.getenv("PRODUCTS_CSV", os.path.join(DATA_DIR, "cleaned", "clean_products.csv"))
+RATINGS_CSV = os.getenv("RATINGS_CSV", os.path.join(DATA_DIR, "cleaned", "clean_ratings.csv"))
 
 COLD_START_USER_ID = "cold_start_user"
 COLD_START_USERNAME = "新注册用户(冷启动测试)"

@@ -15,11 +15,16 @@ rcs_group3/
 │   ├── __init__.py                 # 导出配置项，支持 `import config`
 │   ├── config.example.py           # 配置文件模板（纳入 Git 版本控制）
 │   └── config.py                   # 本地真实配置（已被 .gitignore 忽略）
-├── data/                           # 【数据集目录】清洗后的美妆电商数据集（已被 .gitignore 忽略）
-│   ├── clean_products.csv          # 商品主数据（106,293 条有效美妆商品）
-│   └── clean_ratings.csv           # 用户评分交互数据（469,486 条记录）
+├── data/                           # 【数据集目录】原始压缩包、清洗后数据集与评测缓存
+│   ├── raw/                        # 原始 Amazon All_Beauty .jsonl.gz 压缩包
+│   ├── cleaned/                    # 清洗后的美妆电商 CSV 数据集
+│   │   ├── clean_products.csv      # 商品主数据（106,293 条有效美妆商品）
+│   │   └── clean_ratings.csv       # 用户评分交互数据（469,486 条记录）
+│   ├── eval_results.json           # 离线消融评测实验结果缓存
+│   └── process_data.py             # 原始 .jsonl.gz 流式解压与初筛脚本
 ├── docs/                           # 【项目文档目录】
-│   └── 项目实践报告.md             # 完整项目实践报告（架构、技术栈、算法数学原理、踩坑与注意事项）
+│   ├── 项目实践报告.md             # 完整项目实践报告（架构、技术栈、算法数学原理、踩坑与注意事项）
+│   └── 数据处理与数据库交互全流程说明.md # 数据转换、总量、分类派生、PostgreSQL 入库与后端 SQL 读取详解
 ├── scripts/                        # 【阶段一 & 阶段二】离线数据工程与推荐算法预计算脚本
 │   ├── __init__.py
 │   ├── db_init_and_import.py       # 自动建库建表、非美妆脏数据过滤、派生子分类、execute_values 高速导入
