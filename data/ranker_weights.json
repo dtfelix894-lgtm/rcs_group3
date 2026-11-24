@@ -1,0 +1,81 @@
+{
+  "version": "2.0",
+  "trained_at": "2026-11-24 19:07:59",
+  "features": [
+    "recall_score",
+    "hot_score_norm",
+    "rating_conf",
+    "price_affinity",
+    "cat_affinity",
+    "brand_affinity",
+    "short_term_match",
+    "is_cf_backed"
+  ],
+  "scaler": {
+    "mean": [
+      0.196361,
+      0.85135,
+      0.677135,
+      0.517129,
+      0.474514,
+      0.094306,
+      0.21066,
+      0.766738
+    ],
+    "scale": [
+      0.231153,
+      0.087443,
+      0.28221,
+      0.106075,
+      0.486107,
+      0.286982,
+      0.224049,
+      0.422908
+    ]
+  },
+  "weights": [
+    0.088233,
+    -0.837273,
+    0.744333,
+    0.082588,
+    -0.208251,
+    0.064407,
+    1.127423,
+    0.877916
+  ],
+  "intercept": -2.203972,
+  "feature_weights": {
+    "recall_score": 0.088233,
+    "hot_score_norm": -0.837273,
+    "rating_conf": 0.744333,
+    "price_affinity": 0.082588,
+    "cat_affinity": -0.208251,
+    "brand_affinity": 0.064407,
+    "short_term_match": 1.127423,
+    "is_cf_backed": 0.877916
+  },
+  "hyperparams": {
+    "w_tfidf": 0.7,
+    "w_sem": 0.3,
+    "w_iuf": 0.5,
+    "w_swing": 0.25,
+    "w_latent_cf": 0.25,
+    "w_cf_max": 0.65,
+    "cf_conf_beta": 8.0,
+    "shrink_lambda": 3.0,
+    "min_co_users": 2,
+    "mmr_lambda": 0.78,
+    "exploration_rate": 0.15,
+    "time_decay": 0.95,
+    "short_half_life_days": 14.0,
+    "long_half_life_days": 180.0,
+    "short_term_weight": 0.65,
+    "long_term_weight": 0.35
+  },
+  "training_stats": {
+    "n_samples": 11202,
+    "n_pos": 1867,
+    "n_neg": 9335,
+    "train_auc": 0.8599
+  }
+}

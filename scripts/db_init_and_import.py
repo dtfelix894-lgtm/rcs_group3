@@ -26,6 +26,8 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 import config
+from app.auth import ensure_auth_schema
+from scripts.migrate_enhancements import apply_enhancements
 
 PAGE_SIZE = 5000          # execute_values 每页行数
 COMMIT_EVERY = 50_000     # 每导入多少行提交一次
@@ -160,6 +162,7 @@ def ensure_database():
 # 2. 建表（外键与二级索引延后创建）
 # ----------------------------------------------------------------------------
 DDL_TABLES = """
+DROP TABLE IF EXISTS user_accounts CASCADE;
 DROP TABLE IF EXISTS item_similarity CASCADE;
 DROP TABLE IF EXISTS interactions CASCADE;
 DROP TABLE IF EXISTS users CASCADE;
@@ -168,6 +171,7 @@ DROP TABLE IF EXISTS products CASCADE;
 CREATE TABLE products (
     item_id VARCHAR(32) PRIMARY KEY,
     title TEXT NOT NULL,
+    title_zh TEXT,                     -- 中文商品展示标题（保留原英文 title 供 TF-IDF 特征提取）
     price NUMERIC(10, 2),
     avg_rating NUMERIC(3, 2) DEFAULT 0.0,
     rating_num INTEGER DEFAULT 0,
@@ -175,7 +179,10 @@ CREATE TABLE products (
     sub_category VARCHAR(32),          -- 由标题关键词派生的美妆子分类（原始 category 仅 2 个取值）
     description TEXT,
     image_url TEXT NOT NULL,
-    hot_score NUMERIC(10, 4) DEFAULT 0.0
+    hot_score NUMERIC(10, 4) DEFAULT 0.0,
+    brand VARCHAR(64) DEFAULT '',
+    tags TEXT[] DEFAULT '{}',
+    image_ok BOOLEAN DEFAULT TRUE
 );
 
 CREATE TABLE users (
@@ -215,6 +222,7 @@ ALTER TABLE item_similarity
 CREATE INDEX idx_products_hot_score ON products(hot_score DESC);
 CREATE INDEX idx_products_category ON products(category);
 CREATE INDEX idx_products_sub_category_hot ON products(sub_category, hot_score DESC);
+CREATE INDEX idx_products_title_zh ON products(title_zh);
 CREATE INDEX idx_interactions_user_time ON interactions(user_id, timestamp DESC);
 CREATE INDEX idx_interactions_item ON interactions(item_id);
 """
@@ -259,6 +267,10 @@ def load_products(sync_csv: bool = True) -> pd.DataFrame:
 
     df["item_id"] = df["item_id"].astype(str).str.strip()
     df["title"] = _blank_to_none(df["title"])
+    if "title_zh" in df.columns:
+        df["title_zh"] = _blank_to_none(df["title_zh"])
+    else:
+        df["title_zh"] = None
     df["image_url"] = _blank_to_none(df["image_url"])
     df["category"] = _blank_to_none(df["category"])
     df["description"] = _blank_to_none(df["description"])
@@ -362,6 +374,7 @@ def import_products(conn, df: pd.DataFrame):
     rows = list(zip(
         df["item_id"].tolist(),
         df["title"].tolist(),
+        _none_if_nan(df["title_zh"]) if "title_zh" in df.columns else [None] * len(df),
         _none_if_nan(df["price"]),
         df["avg_rating"].astype(float).tolist(),
         df["rating_num"].astype(np.int64).tolist(),
@@ -372,7 +385,7 @@ def import_products(conn, df: pd.DataFrame):
     ))
     bulk_insert(
         conn,
-        "INSERT INTO products (item_id, title, price, avg_rating, rating_num, "
+        "INSERT INTO products (item_id, title, title_zh, price, avg_rating, rating_num, "
         "category, sub_category, description, image_url) VALUES %s",
         rows, "products",
     )
@@ -416,8 +429,11 @@ def post_load(conn):
     t0 = time.time()
     with conn.cursor() as cur:
         cur.execute(DDL_POST_LOAD)
+        ensure_auth_schema(cur)
+        apply_enhancements(cur)
     conn.commit()
     log(f"外键与二级索引创建完成，耗时 {time.time() - t0:.1f}s")
+    log("⚠️ 重新导入会清空所有注册账号；user_accounts 表已重建")
 
     old = conn.autocommit
     conn.autocommit = True

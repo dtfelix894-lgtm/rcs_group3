@@ -1,0 +1,120 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #E3E6E6;
+    color: #0F1111;
+    font-family: "PingFang SC", "Microsoft YaHei", "Amazon Ember", Arial, sans-serif;
+  }
+}
+
+/* Amazon 经典 1px 悬停描边（不引起布局抖动） */
+.amz-nav-item {
+  border: 1px solid transparent;
+  border-radius: 2px;
+  transition: border-color 0.12s ease;
+}
+.amz-nav-item:hover {
+  border-color: #ffffff;
+}
+
+/* Amazon 黄色 / 橙色按钮 */
+.amz-btn-yellow {
+  background-color: #FFD814;
+  border: 1px solid #FCD200;
+  color: #0F1111;
+  box-shadow: 0 2px 5px 0 rgba(213, 217, 217, 0.5);
+  transition: background-color 0.15s ease;
+}
+.amz-btn-yellow:hover:not(:disabled) {
+  background-color: #F7CA00;
+  border-color: #F2C200;
+}
+
+.amz-btn-amber {
+  background-color: #FFA41C;
+  border: 1px solid #FF8F00;
+  color: #0F1111;
+  box-shadow: 0 2px 5px 0 rgba(213, 217, 217, 0.5);
+  transition: background-color 0.15s ease;
+}
+.amz-btn-amber:hover:not(:disabled) {
+  background-color: #FA8900;
+  border-color: #E37B00;
+}
+
+/* Best Seller 斜角丝带 */
+.amz-ribbon {
+  position: relative;
+  display: inline-block;
+  background-color: #E47911;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 10px 2px 8px;
+  line-height: 1.3;
+  clip-path: polygon(0 0, 100% 0, calc(100% - 7px) 100%, 0 100%);
+}
+
+/* Hero 底部渐变融入手工画布底色 #E3E6E6 */
+.amz-hero-fade {
+  background: linear-gradient(to bottom, rgba(227, 230, 230, 0) 0%, rgba(227, 230, 230, 0.72) 60%, #E3E6E6 100%);
+}
+
+/* 横向货架隐藏原生滚动条 / 自定义细滚动条 */
+.amz-shelf-scroll::-webkit-scrollbar {
+  height: 7px;
+}
+.amz-shelf-scroll::-webkit-scrollbar-track {
+  background: #f1f5f9;
+  border-radius: 4px;
+}
+.amz-shelf-scroll::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 4px;
+}
+.amz-shelf-scroll::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 骨架屏闪烁 */
+.skeleton {
+  background: linear-gradient(90deg, #f1f5f9 25%, #e2e8f0 37%, #f1f5f9 63%);
+  background-size: 400% 100%;
+  animation: amz-sk 1.4s ease infinite;
+}
+@keyframes amz-sk {
+  0% { background-position: 100% 50%; }
+  100% { background-position: 0 50%; }
+}
+
+/* 过渡动画 */
+.fade-enter-active, .fade-leave-active {
+  transition: opacity 0.2s ease;
+}
+.fade-enter-from, .fade-leave-to {
+  opacity: 0;
+}
+.drawer-enter-active, .drawer-leave-active {
+  transition: transform 0.25s ease;
+}
+.drawer-enter-from, .drawer-leave-to {
+  transform: translateX(-100%);
+}
+.toast-enter-active, .toast-leave-active {
+  transition: all 0.25s ease;
+}
+.toast-enter-from, .toast-leave-to {
+  opacity: 0;
+  transform: translateY(-10px);
+}

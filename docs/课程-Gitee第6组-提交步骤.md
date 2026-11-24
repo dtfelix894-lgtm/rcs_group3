@@ -40,15 +40,15 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 
 robocopy $src $dst /E `
   /XD .git .venv venv .idea __pycache__ .vercel node_modules docs `
-  /XF config\config.py .env .env.local .env.* `
+  /XF config.py .env .env.local .env.* `
   /NFL /NDL /NJH /NJS /nc /ns /np
 
 # 仅从本机拷贝《项目实践报告》（不拷贝 docs 下其余文件）
 New-Item -ItemType Directory -Force -Path "$dst\docs" | Out-Null
 Copy-Item "$src\docs\项目实践报告.md" "$dst\docs\" -Force
 
-# 大体积数据不要交：删掉已拷入的 CSV（若存在）
-Remove-Item "$dst\data\*.csv" -ErrorAction SilentlyContinue
+# 保留 data\eval_results.json、data\ranker_weights.json 与 static\；删掉大体积 CSV 与原始压缩包：
+Remove-Item "$dst\data\cleaned\*.csv", "$dst\data\raw\*.gz" -ErrorAction SilentlyContinue
 ```
 
 确认 **`groups/group-06/config/config.py` 不存在**（仅保留 `config.example.py`）。
@@ -83,16 +83,17 @@ git push -u origin group/group-06
 2. **Pull Requests** → **创建 Pull Request**
 3. **源**：你的仓库 + 分支 `group/group-06`
 4. **目标**：`ai-chenshuo/recommendation-system-course` + 分支 **`main`**
-5. 标题示例：`第6组：提交智选电商推荐系统`
-6. 正文说明：已完成工程目录、`README`、详细文档见 `groups/group-06/docs/项目实践报告.md`
+5. 标题示例：`第6组：提交智选美妆个性化推荐系统`
+6. 正文说明：已完成工程目录、`README`、第一/二梯队算法升级与全栈交互闭环，详细文档见 `groups/group-06/docs/项目实践报告.md`
 
 ---
 
 ## 检查清单（课程 CONTRIBUTING）
 
-- [ ] 未提交 `config/config.py`、`.env`、大数据 CSV  
-- [ ] `groups/group-06/README.md` 已填写组员  
-- [ ] `requirements.txt` 已在 `group-06` 根目录  
+- [ ] 未提交 `config/config.py`、`.env*`、`*.csv`、`*.gz`、`frontend/node_modules/`
+- [ ] 已保留 `static/`、`data/eval_results.json`、`data/ranker_weights.json`
+- [ ] `groups/group-06/README.md` 已核对组员分工与最新评测结果
+- [ ] `requirements.txt` 已在 `group-06` 根目录
 - [ ] PR 目标为教师仓库 **main**
 
 若教师**只要报告**、不要整仓代码，步骤见 `docs/Gitee小组6提交指南.md` 的「§〇」（同样只提交该报告，不附带其它 `docs` 文件）。

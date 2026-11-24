@@ -61,17 +61,18 @@ git switch -c group/group-06
 $src = "D:\PycharmProjects\rcs_group3"
 $dst = "groups\group-06"
 New-Item -ItemType Directory -Force -Path $dst | Out-Null
-robocopy $src $dst /E /XD .git .venv venv .idea __pycache__ docs /XF config\config.py .env* `
+robocopy $src $dst /E /XD .git .venv venv .idea __pycache__ .vercel node_modules docs /XF config.py .env .env.local .env.* `
   /NFL /NDL /NJH /NJS /nc /ns /np
 New-Item -ItemType Directory -Force -Path "$dst\docs" | Out-Null
 Copy-Item "$src\docs\项目实践报告.md" "$dst\docs\" -Force
-# 若 data 下有大 CSV，课程不建议提交大文件，可删掉 group-06\data\*.csv 后再 git add
+# 注意保留 data\eval_results.json、data\ranker_weights.json 与 static\ 构建产物；大体积 CSV 与 gz 压缩包不要提交：
+Remove-Item "$dst\data\cleaned\*.csv", "$dst\data\raw\*.gz" -ErrorAction SilentlyContinue
 
 # 4. 将 README 范本复制为 groups/group-06/README.md（见 docs/课程-Gitee第6组-提交步骤.md），检查 .gitignore
 
 git status
 git add groups/group-06
-git commit -m "feat: add group 06 recommendation system (智选电商)"
+git commit -m "feat: add group 06 recommendation system (智选美妆)"
 git push -u origin group/group-06
 ```
 
@@ -85,11 +86,11 @@ git push -u origin group/group-06
 
 | 小节 | 本仓库可写内容 |
 |------|----------------|
-| 第 X 组 → **第 6 组** | 项目名称：**智选电商 · 个性化推荐系统** |
+| 第 X 组 → **第 6 组** | 项目名称：**智选美妆 · 个性化推荐系统** |
 | 组员 | 姓名 / 学号 / 分工（自行填写） |
-| 问题定义 | 美妆电商、稀疏交互、冷启动（摘自《项目实践报告》） |
-| 方法 | 贝叶斯热门、TF-IDF、Item-CF、混合相似度、在线时间衰减（点到为止） |
-| 运行方式 | `pip install -r requirements.txt`、配置 Neon/本地 PG、`推荐系统演示.bat` 或 `uvicorn app.main:app` |
+| 问题定义 | 美妆电商、10万+商品、极度稀疏交互、冷启动（摘自《项目实践报告》） |
+| 方法 | 贝叶斯热门、字段加权TF-IDF+128d语义SVD、ItemCF-IUF+Swing+64d潜在SVD、8维精排与MMR（点到为止） |
+| 运行方式 | `pip install -r requirements.txt`、配置 Neon/本地 PG、增量迁移与回填、`推荐系统演示.bat` 或 `uvicorn app.main:app` |
 | 实验结果 | 粘贴 `/api/metrics` 或 `data/eval_results.json` 中 Hybrid vs 基线；注明 LLOO 与 K |
 | 复现信息 | Python 版本、随机种子 42（评测脚本）、数据版本说明 |
 
@@ -109,9 +110,9 @@ git push -u origin group/group-06
 ## 五、提交前自检清单（来自 CONTRIBUTING）
 
 - [ ] 干净环境可按 README 运行
-- [ ] 未提交数据集、密钥、`config.py`、`.env`、超大文件
-- [ ] `README.md` 含运行方式与实验结果
-- [ ] 指标与实验协议写清楚（LLOO / HitRate@K / NDCG@K 等）
+- [ ] 未提交 `config/config.py`、`.env*`、`*.csv`、`*.gz`、`frontend/node_modules/`
+- [ ] 已保留 `static/` 构建产物、`data/eval_results.json` 与 `data/ranker_weights.json`
+- [ ] `README.md` 含运行方式与最新实验结果（含 LLOO / HitRate@K / NDCG@K / ILS@K 等）
 
 ---
 
