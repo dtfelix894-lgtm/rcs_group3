@@ -28,3 +28,4 @@ frontend/node_modules/
 
 # Office temp lock files
 ~$*
+.env*

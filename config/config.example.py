@@ -24,5 +24,5 @@ RATINGS_CSV = os.getenv("RATINGS_CSV", os.path.join(DATA_DIR, "cleaned", "clean_
 COLD_START_USER_ID = "cold_start_user"
 COLD_START_USERNAME = "新注册用户(冷启动测试)"
 
-AUTH_SECRET = os.getenv("AUTH_SECRET", "dev-only-change-me-rcs-group3")
+AUTH_SECRET = os.getenv("AUTH_SECRET", "dev-only-change-me-rcs-group6")
 TOKEN_TTL_DAYS = int(os.getenv("TOKEN_TTL_DAYS", "7"))
