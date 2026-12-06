@@ -76,6 +76,7 @@ from app.auth import (
     verify_password,
 )
 from app.recommender import (
+    DEFAULT_BEHAVIOR_WEIGHTS,
     LIST_COLUMNS,
     POSITIVE_THRESHOLD,
     fetch_hot_items,
@@ -88,12 +89,14 @@ EVAL_JSON_PATH = os.path.join(config.DATA_DIR, "eval_results.json")
 RESETTABLE_USERS = {config.COLD_START_USER_ID}  # 允许被重置的测试账号
 CACHE_TTL_SECONDS = 300  # 5 分钟进程内缓存
 
-app = FastAPI(title="智选电商 · 个性化推荐系统", version="1.2.0")
+app = FastAPI(title="智选电商 · 个性化推荐系统", version="3.0.0")
 app.add_middleware(GZipMiddleware, minimum_size=500)
 _pool: Optional[ThreadedConnectionPool] = None
 _pool_lock = threading.Lock()
 _auth_schema_ready = False
 _auth_schema_lock = threading.Lock()
+_behavior_schema_ready = False
+_behavior_schema_lock = threading.Lock()
 _ttl_caches: dict[str, dict] = {}
 _ttl_lock = threading.Lock()
 
@@ -135,6 +138,125 @@ def _ensure_auth() -> None:
             with get_cursor(commit=True) as cur:
                 ensure_auth_schema(cur)
             _auth_schema_ready = True
+
+
+def _ensure_behaviors() -> None:
+    """进程内首次访问行为流表时幂等确保 user_behaviors 存在且 interactions.rating 允许为空。"""
+    global _behavior_schema_ready
+    if _behavior_schema_ready:
+        return
+    with _behavior_schema_lock:
+        if not _behavior_schema_ready:
+            with get_cursor(commit=True) as cur:
+                cur.execute(
+                    """
+                    ALTER TABLE interactions ALTER COLUMN rating DROP NOT NULL;
+                    CREATE TABLE IF NOT EXISTS user_behaviors (
+                        id BIGSERIAL PRIMARY KEY,
+                        user_id VARCHAR(64) NOT NULL,
+                        item_id VARCHAR(32) NOT NULL,
+                        behavior_type VARCHAR(16) NOT NULL CHECK (behavior_type IN ('pv', 'fav', 'cart', 'buy', 'dislike')),
+                        dwell_ms INT NOT NULL DEFAULT 0 CHECK (dwell_ms >= 0),
+                        session_id VARCHAR(64) DEFAULT '',
+                        meta JSONB DEFAULT '{}'::jsonb,
+                        created_at BIGINT NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_user_behaviors_uid_time
+                        ON user_behaviors (user_id, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_user_behaviors_uid_type_time
+                        ON user_behaviors (user_id, behavior_type, created_at DESC);
+                    CREATE INDEX IF NOT EXISTS idx_user_behaviors_item_type
+                        ON user_behaviors (item_id, behavior_type);
+                    """
+                )
+            _behavior_schema_ready = True
+
+
+def _record_behavior(
+    cur,
+    user_id: str,
+    item_id: str,
+    behavior_type: str,
+    dwell_ms: int = 0,
+    session_id: str = "",
+    meta: Optional[dict] = None,
+    ts: Optional[int] = None,
+) -> dict:
+    """写入一条隐式行为事件（对 30s 内 pv 与 60s 内 cart 做合并去抖，防止事件表刷爆）。"""
+    ts_val = ts if ts is not None else now_ms()
+    dwell = max(0, min(3_600_000, int(dwell_ms or 0)))
+    sess = (session_id or "").strip()[:64]
+    meta_json = json.dumps(meta or {}, ensure_ascii=False)
+
+    if behavior_type == "pv":
+        cur.execute(
+            """
+            SELECT id, dwell_ms FROM user_behaviors
+            WHERE user_id = %s AND item_id = %s AND behavior_type = 'pv'
+              AND created_at >= %s
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id, item_id, ts_val - 30_000),
+        )
+        prev = cur.fetchone()
+        if prev:
+            merged_dwell = max(int(prev["dwell_ms"] or 0), dwell)
+            cur.execute(
+                """
+                UPDATE user_behaviors
+                SET dwell_ms = %s, created_at = %s,
+                    session_id = CASE WHEN %s <> '' THEN %s ELSE session_id END
+                WHERE id = %s
+                RETURNING id, behavior_type, dwell_ms, created_at
+                """,
+                (merged_dwell, ts_val, sess, sess, prev["id"]),
+            )
+            return cur.fetchone()
+    elif behavior_type == "cart":
+        cur.execute(
+            """
+            SELECT id FROM user_behaviors
+            WHERE user_id = %s AND item_id = %s AND behavior_type = 'cart'
+              AND created_at >= %s
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id, item_id, ts_val - 60_000),
+        )
+        prev = cur.fetchone()
+        if prev:
+            cur.execute(
+                "UPDATE user_behaviors SET created_at = %s WHERE id = %s "
+                "RETURNING id, behavior_type, dwell_ms, created_at",
+                (ts_val, prev["id"]),
+            )
+            return cur.fetchone()
+    elif behavior_type == "dislike":
+        cur.execute(
+            """
+            SELECT id FROM user_behaviors
+            WHERE user_id = %s AND item_id = %s AND behavior_type = 'dislike'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (user_id, item_id),
+        )
+        prev = cur.fetchone()
+        if prev:
+            cur.execute(
+                "UPDATE user_behaviors SET created_at = %s, meta = %s::jsonb WHERE id = %s "
+                "RETURNING id, behavior_type, dwell_ms, created_at",
+                (ts_val, meta_json, prev["id"]),
+            )
+            return cur.fetchone()
+
+    cur.execute(
+        """
+        INSERT INTO user_behaviors (user_id, item_id, behavior_type, dwell_ms, session_id, meta, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
+        RETURNING id, behavior_type, dwell_ms, created_at
+        """,
+        (user_id, item_id, behavior_type, dwell, sess, meta_json, ts_val),
+    )
+    return cur.fetchone()
 
 
 @app.on_event("shutdown")
@@ -209,12 +331,12 @@ def get_account(cur, user_id: str) -> Optional[dict]:
 
 
 def account_payload(cur, user_id: str) -> Optional[dict]:
+    _ensure_behaviors()
     cur.execute(
         """
         SELECT u.user_id, u.username, a.login_name,
                COALESCE(a.preferred_categories, '{}') AS preferred_categories,
-               a.created_at,
-               (SELECT COUNT(*) FROM interactions i WHERE i.user_id = u.user_id) AS interaction_count
+               a.created_at
         FROM users u
         JOIN user_accounts a ON a.user_id = u.user_id
         WHERE u.user_id = %s
@@ -225,12 +347,13 @@ def account_payload(cur, user_id: str) -> Optional[dict]:
     if not row:
         return None
     created_at = row["created_at"].isoformat() if row["created_at"] else None
+    cnt = interaction_count(cur, user_id)
     return to_native({
         "user_id": row["user_id"],
         "login_name": row["login_name"],
         "username": row["username"],
         "preferred_categories": list(row["preferred_categories"] or []),
-        "interaction_count": row["interaction_count"],
+        "interaction_count": cnt,
         "created_at": created_at,
         "is_registered": True,
         "is_cold_start_account": False,
@@ -251,7 +374,17 @@ def user_exists(cur, user_id: str) -> bool:
 
 
 def interaction_count(cur, user_id: str) -> int:
-    cur.execute("SELECT COUNT(*) AS n FROM interactions WHERE user_id = %s", (user_id,))
+    _ensure_behaviors()
+    cur.execute(
+        """
+        SELECT COUNT(DISTINCT item_id) AS n FROM (
+            SELECT item_id FROM interactions WHERE user_id = %s
+            UNION ALL
+            SELECT item_id FROM user_behaviors WHERE user_id = %s AND behavior_type <> 'dislike'
+        ) t
+        """,
+        (user_id, user_id),
+    )
     return cur.fetchone()["n"]
 
 
@@ -418,11 +551,13 @@ def auth_check_username(login_name: str = Query("", max_length=64)):
 
 @app.delete("/api/auth/me")
 def auth_delete_me(auth_uid: str = Depends(require_user_id)):
-    """注销当前登录账号（级联清理 users/user_accounts/interactions/购物车/地址/订单，便于测试清理）。"""
+    """注销当前登录账号（级联清理 users/user_accounts/interactions/user_behaviors/购物车/地址/订单，便于测试清理）。"""
     _ensure_auth()
+    _ensure_behaviors()
     with get_cursor(commit=True) as cur:
         if not get_account(cur, auth_uid):
             raise HTTPException(401, "账号不存在或登录已失效")
+        cur.execute("DELETE FROM user_behaviors WHERE user_id = %s", (auth_uid,))
         cur.execute("DELETE FROM user_cart WHERE user_id = %s", (auth_uid,))
         cur.execute("DELETE FROM user_addresses WHERE user_id = %s", (auth_uid,))
         cur.execute("DELETE FROM orders WHERE user_id = %s", (auth_uid,))
@@ -632,35 +767,160 @@ def users_search(
 
 @app.get("/api/users/{user_id}/history")
 def user_history(user_id: str, limit: int = Query(30, ge=1, le=100)):
+    _ensure_behaviors()
     with get_cursor() as cur:
         if not user_exists(cur, user_id):
             raise HTTPException(404, "用户不存在")
         cur.execute(
             f"""
-            SELECT {LIST_COLUMNS}, i.rating::float8 AS user_rating, i.action_type AS user_action,
-                   i.is_fav, i.timestamp
-            FROM interactions i JOIN products p ON p.item_id = i.item_id
-            WHERE i.user_id = %s
-            ORDER BY i.timestamp DESC LIMIT %s
+            WITH merged AS (
+                SELECT item_id, rating::float8 AS user_rating, action_type AS user_action,
+                       is_fav, timestamp AS ts
+                FROM interactions
+                WHERE user_id = %s
+                UNION ALL
+                SELECT item_id, NULL::float8 AS user_rating,
+                       CASE WHEN behavior_type = 'buy' THEN 'purchase' ELSE behavior_type END AS user_action,
+                       (behavior_type = 'fav') AS is_fav,
+                       created_at AS ts
+                FROM user_behaviors
+                WHERE user_id = %s AND behavior_type <> 'dislike'
+            ),
+            dedup AS (
+                SELECT DISTINCT ON (item_id)
+                       item_id,
+                       MAX(user_rating) OVER (PARTITION BY item_id) AS user_rating,
+                       user_action,
+                       BOOL_OR(is_fav) OVER (PARTITION BY item_id) AS is_fav,
+                       ts
+                FROM merged
+                ORDER BY item_id, ts DESC
+            )
+            SELECT {LIST_COLUMNS}, d.user_rating, d.user_action, d.is_fav, d.ts AS timestamp
+            FROM dedup d JOIN products p ON p.item_id = d.item_id
+            ORDER BY d.ts DESC LIMIT %s
             """,
-            (user_id, limit),
+            (user_id, user_id, limit),
         )
         rows = cur.fetchall()
-        total = interaction_count(cur, user_id)
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT item_id) AS n FROM (
+                SELECT item_id FROM interactions WHERE user_id = %s
+                UNION ALL
+                SELECT item_id FROM user_behaviors WHERE user_id = %s AND behavior_type <> 'dislike'
+            ) t
+            """,
+            (user_id, user_id),
+        )
+        total = cur.fetchone()["n"]
     return to_native({"user_id": user_id, "total": total, "items": rows})
+
+
+@app.get("/api/users/{user_id}/behavior-summary")
+def user_behavior_summary(user_id: str, days: int = Query(30, ge=1, le=365)):
+    """返回用户近 N 天隐式行为漏斗分布、有效浏览率、实时捕捉到的兴趣品类/品牌及近期明细。"""
+    _ensure_behaviors()
+    since_ms = now_ms() - days * 86_400_000
+    with get_cursor() as cur:
+        if not user_exists(cur, user_id):
+            raise HTTPException(404, "用户不存在")
+        cur.execute(
+            """
+            SELECT behavior_type,
+                   COUNT(*) AS total_cnt,
+                   COUNT(*) FILTER (WHERE behavior_type = 'pv' AND dwell_ms >= 3000) AS eff_pv_cnt,
+                   AVG(dwell_ms) FILTER (WHERE behavior_type = 'pv' AND dwell_ms > 0)::float8 AS avg_dwell_ms
+            FROM user_behaviors
+            WHERE user_id = %s AND created_at >= %s
+            GROUP BY behavior_type
+            """,
+            (user_id, since_ms),
+        )
+        funnel = {"pv": 0, "effective_pv": 0, "fav": 0, "cart": 0, "buy": 0, "dislike": 0}
+        avg_dwell_ms = 0.0
+        for r in cur.fetchall():
+            bt = r["behavior_type"]
+            if bt in funnel:
+                funnel[bt] = int(r["total_cnt"] or 0)
+            if bt == "pv":
+                funnel["effective_pv"] = int(r["eff_pv_cnt"] or 0)
+                avg_dwell_ms = round(float(r["avg_dwell_ms"] or 0.0), 1)
+
+        cur.execute(
+            """
+            SELECT COALESCE(p.sub_category, '其他') AS name, COUNT(*) AS count
+            FROM user_behaviors b JOIN products p ON p.item_id = b.item_id
+            WHERE b.user_id = %s AND b.created_at >= %s AND b.behavior_type <> 'dislike'
+            GROUP BY 1 ORDER BY 2 DESC LIMIT 5
+            """,
+            (user_id, since_ms),
+        )
+        top_categories = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT p.brand AS name, COUNT(*) AS count
+            FROM user_behaviors b JOIN products p ON p.item_id = b.item_id
+            WHERE b.user_id = %s AND b.created_at >= %s
+              AND b.behavior_type <> 'dislike' AND p.brand IS NOT NULL AND p.brand <> ''
+            GROUP BY 1 ORDER BY 2 DESC LIMIT 5
+            """,
+            (user_id, since_ms),
+        )
+        top_brands = cur.fetchall()
+
+        cur.execute(
+            """
+            SELECT b.id, b.item_id, b.behavior_type, b.dwell_ms, b.created_at,
+                   COALESCE(p.title_zh, p.title) AS title_zh, p.sub_category, p.brand
+            FROM user_behaviors b JOIN products p ON p.item_id = b.item_id
+            WHERE b.user_id = %s
+            ORDER BY b.created_at DESC LIMIT 15
+            """,
+            (user_id,),
+        )
+        recent = cur.fetchall()
+
+        cur.execute("SELECT COUNT(*) AS cnt FROM interactions WHERE user_id = %s AND rating IS NOT NULL", (user_id,))
+        explicit_cnt = cur.fetchone()["cnt"]
+
+    eff_ratio = round(funnel["effective_pv"] / funnel["pv"], 4) if funnel["pv"] > 0 else 0.0
+    return to_native({
+        "user_id": user_id,
+        "days": days,
+        "funnel": funnel,
+        "effective_pv_ratio": eff_ratio,
+        "avg_pv_dwell_ms": avg_dwell_ms,
+        "explicit_rating_count": explicit_cnt,
+        "top_categories": top_categories,
+        "top_brands": top_brands,
+        "recent": recent,
+        "default_weights": DEFAULT_BEHAVIOR_WEIGHTS,
+    })
 
 
 @app.delete("/api/users/{user_id}/interactions")
 def reset_user(user_id: str, auth_uid: Optional[str] = Depends(get_optional_user_id)):
     _ensure_auth()
+    _ensure_behaviors()
     with get_cursor(commit=True) as cur:
         is_resettable_demo = user_id in RESETTABLE_USERS
         is_own_account = auth_uid == user_id and get_account(cur, user_id) is not None
         if not (is_resettable_demo or is_own_account):
             raise HTTPException(403, "仅允许重置冷启动测试账号或您本人的注册账号")
         cur.execute("DELETE FROM interactions WHERE user_id = %s", (user_id,))
-        deleted = cur.rowcount
-    return {"success": True, "user_id": user_id, "deleted": deleted, "interaction_count": 0}
+        deleted_inter = cur.rowcount
+        cur.execute("DELETE FROM user_behaviors WHERE user_id = %s", (user_id,))
+        deleted_beh = cur.rowcount
+        cur.execute("DELETE FROM user_cart WHERE user_id = %s", (user_id,))
+    return {
+        "success": True,
+        "user_id": user_id,
+        "deleted": deleted_inter,
+        "deleted_behaviors": deleted_beh,
+        "interaction_count": 0,
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -1159,7 +1419,7 @@ def product_rating_stats(item_id: str):
 
         cur.execute(
             "SELECT LEAST(GREATEST(ROUND(rating)::int, 1), 5) AS star, COUNT(*) AS cnt "
-            "FROM interactions WHERE item_id = %s GROUP BY 1",
+            "FROM interactions WHERE item_id = %s AND rating IS NOT NULL GROUP BY 1",
             (item_id,),
         )
         hist_rows = cur.fetchall()
@@ -1174,7 +1434,7 @@ def product_rating_stats(item_id: str):
             weighted_sum += int(r["star"]) * cnt
 
         cur.execute(
-            "SELECT AVG(rating)::float8 AS avg_r FROM interactions WHERE item_id = %s",
+            "SELECT AVG(rating)::float8 AS avg_r FROM interactions WHERE item_id = %s AND rating IS NOT NULL",
             (item_id,),
         )
         avg_row = cur.fetchone()
@@ -1189,7 +1449,7 @@ def product_rating_stats(item_id: str):
             "  CASE WHEN timestamp >= 1000000000000 THEN timestamp / 1000.0 ELSE timestamp END"
             "), 'YYYY-MM') AS month, "
             "COUNT(*) AS count, ROUND(AVG(rating)::numeric, 2)::float8 AS avg "
-            "FROM interactions WHERE item_id = %s GROUP BY 1 ORDER BY 1 DESC LIMIT 12",
+            "FROM interactions WHERE item_id = %s AND rating IS NOT NULL GROUP BY 1 ORDER BY 1 DESC LIMIT 12",
             (item_id,),
         )
         trend = list(reversed(cur.fetchall()))
@@ -1249,14 +1509,31 @@ def recommend_similar(item_id: str, limit: int = Query(6, ge=1, le=20)):
 
 
 @app.get("/api/recommend/user/{user_id}")
-def recommend_user(user_id: str, limit: int = Query(12, ge=1, le=50)):
+def recommend_user(
+    user_id: str,
+    limit: int = Query(12, ge=1, le=50),
+    w_pv: Optional[float] = Query(None, ge=0.0, le=10.0),
+    w_fav: Optional[float] = Query(None, ge=0.0, le=10.0),
+    w_cart: Optional[float] = Query(None, ge=0.0, le=10.0),
+    w_buy: Optional[float] = Query(None, ge=0.0, le=10.0),
+):
     _ensure_auth()
+    _ensure_behaviors()
+    b_overrides = {
+        k: v for k, v in (("pv", w_pv), ("fav", w_fav), ("cart", w_cart), ("buy", w_buy)) if v is not None
+    }
     with get_cursor() as cur:
         if not user_exists(cur, user_id):
             raise HTTPException(404, "用户不存在")
         acc = get_account(cur, user_id)
         prefs = list((acc or {}).get("preferred_categories") or [])
-        result = recommend_for_user(cur, user_id, limit=limit, prefs=prefs)
+        result = recommend_for_user(
+            cur,
+            user_id,
+            limit=limit,
+            prefs=prefs,
+            behavior_weights=b_overrides or None,
+        )
     return to_native(result)
 
 
@@ -1336,13 +1613,13 @@ def _build_dashboard(cur) -> dict:
     cur.execute(
         """
         SELECT LEAST(GREATEST(ROUND(rating)::int, 1), 5) AS star, COUNT(*) AS count
-        FROM interactions GROUP BY 1 ORDER BY 1
+        FROM interactions WHERE rating IS NOT NULL GROUP BY 1 ORDER BY 1
         """
     )
     ratings = cur.fetchall()
     cur.execute(
         """
-        SELECT COUNT(*) FILTER (WHERE rating >= %s) AS positive,
+        SELECT COUNT(*) FILTER (WHERE rating IS NOT NULL AND rating >= %s) AS positive,
                COUNT(*) FILTER (WHERE is_fav)        AS favorites,
                MIN(timestamp) AS first_ts, MAX(timestamp) AS last_ts
         FROM interactions
@@ -1401,6 +1678,31 @@ def _build_dashboard(cur) -> dict:
     cur.execute("SELECT COUNT(*) AS cnt FROM orders")
     orders_count = cur.fetchone()["cnt"]
 
+    beh_funnel = {"pv": 0, "effective_pv": 0, "fav": 0, "cart": 0, "buy": 0, "dislike": 0}
+    beh_users = 0
+    beh_total = 0
+    try:
+        cur.execute(
+            """
+            SELECT behavior_type,
+                   COUNT(*) AS cnt,
+                   COUNT(*) FILTER (WHERE behavior_type = 'pv' AND dwell_ms >= 3000) AS eff_pv
+            FROM user_behaviors GROUP BY behavior_type
+            """
+        )
+        for r in cur.fetchall():
+            bt = r["behavior_type"]
+            c = int(r["cnt"] or 0)
+            beh_total += c
+            if bt in beh_funnel:
+                beh_funnel[bt] = c
+            if bt == "pv":
+                beh_funnel["effective_pv"] = int(r["eff_pv"] or 0)
+        cur.execute("SELECT COUNT(DISTINCT user_id) AS ucnt FROM user_behaviors")
+        beh_users = int(cur.fetchone()["ucnt"] or 0)
+    except Exception:
+        pass
+
     n_users, n_items, n_inter = tables["users"], tables["products"], tables["interactions"]
     brand_coverage = product_stats["with_brand"] / max(n_items, 1)
     tag_coverage = product_stats["with_tags"] / max(n_items, 1)
@@ -1409,6 +1711,13 @@ def _build_dashboard(cur) -> dict:
         "brand_coverage": brand_coverage,
         "tag_coverage": tag_coverage,
         "orders_count": orders_count,
+        "behaviors": {
+            "total": beh_total,
+            "active_users": beh_users,
+            "funnel": beh_funnel,
+            "effective_pv_ratio": round(beh_funnel["effective_pv"] / beh_funnel["pv"], 4) if beh_funnel["pv"] > 0 else 0.0,
+            "default_weights": DEFAULT_BEHAVIOR_WEIGHTS,
+        },
         "tables": [
             {"name": "products", "label": "商品", "rows": n_items, "desc": "清洗后的美妆商品 · 含派生子分类、品牌、功效标签与 hot_score"},
             {"name": "users", "label": "用户", "rows": n_users, "desc": "真实评论用户 + 冷启动测试账号 + 站内注册用户"},
@@ -1588,6 +1897,7 @@ class InteractionIn(BaseModel):
 @app.post("/api/interactions")
 def create_interaction(body: InteractionIn, auth_uid: Optional[str] = Depends(get_optional_user_id)):
     _ensure_auth()
+    _ensure_behaviors()
     ts = now_ms()
     with get_cursor(commit=True) as cur:
         if not user_exists(cur, body.user_id):
@@ -1614,18 +1924,21 @@ def create_interaction(body: InteractionIn, auth_uid: Optional[str] = Depends(ge
                 """,
                 (body.user_id, body.item_id, rating, ts),
             )
+            row = cur.fetchone()
         elif body.action_type == "fav":
-            # 收藏：新记录按 5 分偏好写入；已有评分则保留原评分，只置收藏标记
+            # v3.0 信号解耦：收藏不再伪造 rating=5.0，仅保留原评分（未评过分为 NULL）并写入 user_behaviors('fav')
             cur.execute(
                 """
                 INSERT INTO interactions (user_id, item_id, rating, action_type, is_fav, timestamp)
-                VALUES (%s, %s, 5.0, 'fav', TRUE, %s)
+                VALUES (%s, %s, NULL, 'fav', TRUE, %s)
                 ON CONFLICT (user_id, item_id) DO UPDATE
                 SET is_fav = TRUE, action_type = 'fav', timestamp = EXCLUDED.timestamp
                 RETURNING rating::float8 AS rating, is_fav, action_type
                 """,
                 (body.user_id, body.item_id, ts),
             )
+            row = cur.fetchone()
+            _record_behavior(cur, body.user_id, body.item_id, "fav", ts=ts)
         else:  # unfav
             cur.execute(
                 """
@@ -1635,9 +1948,14 @@ def create_interaction(body: InteractionIn, auth_uid: Optional[str] = Depends(ge
                 """,
                 (ts, body.user_id, body.item_id),
             )
-        row = cur.fetchone()
+            row = cur.fetchone()
+            cur.execute(
+                "DELETE FROM user_behaviors WHERE user_id = %s AND item_id = %s AND behavior_type = 'fav'",
+                (body.user_id, body.item_id),
+            )
         total = interaction_count(cur, body.user_id)
 
+    _dashboard_cache["at"] = 0.0
     return to_native({
         "success": True,
         "user_id": body.user_id,
@@ -1648,6 +1966,140 @@ def create_interaction(body: InteractionIn, auth_uid: Optional[str] = Depends(ge
         "timestamp": ts,
         "interaction_count": total,
     })
+
+
+# ----------------------------------------------------------------------------
+# v3.0 隐式多行为事件流上报与负反馈管理（pv / fav / cart / buy / dislike）
+# ----------------------------------------------------------------------------
+class BehaviorIn(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=64)
+    item_id: str = Field(..., min_length=1, max_length=32)
+    behavior_type: Literal["pv", "fav", "cart", "buy", "dislike"]
+    dwell_ms: int = Field(0, ge=0, le=3_600_000)
+    session_id: str = Field("", max_length=64)
+    meta: Optional[dict] = None
+
+
+class BehaviorBatchIn(BaseModel):
+    events: list[BehaviorIn] = Field(default_factory=list, max_length=50)
+
+
+@app.post("/api/behaviors")
+def create_behavior(body: BehaviorIn, auth_uid: Optional[str] = Depends(get_optional_user_id)):
+    """上报单条隐式行为或显式不感兴趣事件（注册账号校验本人令牌，体验/冷启动账号直接放行）。"""
+    _ensure_auth()
+    _ensure_behaviors()
+    ts = now_ms()
+    with get_cursor(commit=True) as cur:
+        if not user_exists(cur, body.user_id):
+            raise HTTPException(404, "用户不存在")
+        if get_account(cur, body.user_id) is not None and auth_uid != body.user_id:
+            raise HTTPException(403, "该账号为注册用户，请先登录本人账号再操作")
+        cur.execute("SELECT 1 FROM products WHERE item_id = %s", (body.item_id,))
+        if not cur.fetchone():
+            raise HTTPException(404, "商品不存在")
+        saved = _record_behavior(
+            cur,
+            user_id=body.user_id,
+            item_id=body.item_id,
+            behavior_type=body.behavior_type,
+            dwell_ms=body.dwell_ms,
+            session_id=body.session_id,
+            meta=body.meta,
+            ts=ts,
+        )
+        total = interaction_count(cur, body.user_id)
+    _dashboard_cache["at"] = 0.0
+    return to_native({
+        "success": True,
+        **saved,
+        "user_id": body.user_id,
+        "item_id": body.item_id,
+        "interaction_count": total,
+    })
+
+
+@app.post("/api/behaviors/batch")
+async def create_behavior_batch(request: Request, auth_uid: Optional[str] = Depends(get_optional_user_id)):
+    """批量/离页 Beacon 上报（同时兼容 application/json 与 navigator.sendBeacon 的 text/plain）。"""
+    _ensure_auth()
+    _ensure_behaviors()
+    try:
+        raw_bytes = await request.body()
+        payload = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+    except Exception:
+        raise HTTPException(400, "无效的 JSON 行为负载")
+
+    if isinstance(payload, dict) and "events" in payload:
+        batch = BehaviorBatchIn(**payload)
+        events = batch.events
+    elif isinstance(payload, dict) and "behavior_type" in payload:
+        events = [BehaviorIn(**payload)]
+    elif isinstance(payload, list):
+        events = [BehaviorIn(**ev) for ev in payload[:50]]
+    else:
+        raise HTTPException(422, "缺少有效的 events 行为列表")
+
+    ts = now_ms()
+    accepted = 0
+    with get_cursor(commit=True) as cur:
+        checked_users: dict[str, bool] = {}
+        item_ids = list({ev.item_id for ev in events})
+        if not item_ids:
+            return {"success": True, "accepted": 0}
+        cur.execute("SELECT item_id FROM products WHERE item_id = ANY(%s)", (item_ids,))
+        valid_items = {r["item_id"] for r in cur.fetchall()}
+
+        for ev in events:
+            if ev.item_id not in valid_items:
+                continue
+            uid = ev.user_id
+            if uid not in checked_users:
+                ok = user_exists(cur, uid) and (get_account(cur, uid) is None or auth_uid == uid)
+                checked_users[uid] = ok
+            if not checked_users[uid]:
+                continue
+            _record_behavior(
+                cur,
+                user_id=uid,
+                item_id=ev.item_id,
+                behavior_type=ev.behavior_type,
+                dwell_ms=ev.dwell_ms,
+                session_id=ev.session_id,
+                meta=ev.meta,
+                ts=ts,
+            )
+            accepted += 1
+
+    if accepted:
+        _dashboard_cache["at"] = 0.0
+    return {"success": True, "accepted": accepted}
+
+
+@app.delete("/api/behaviors/dislike/{item_id}")
+def undo_dislike(
+    item_id: str,
+    user_id: Optional[str] = Query(None, max_length=64),
+    auth_uid: Optional[str] = Depends(get_optional_user_id),
+):
+    """撤销对某商品的「不感兴趣」标记。"""
+    _ensure_auth()
+    _ensure_behaviors()
+    target_uid = (user_id or auth_uid or "").strip()
+    if not target_uid:
+        raise HTTPException(422, "请提供 user_id 或登录令牌")
+    with get_cursor(commit=True) as cur:
+        if not user_exists(cur, target_uid):
+            raise HTTPException(404, "用户不存在")
+        if get_account(cur, target_uid) is not None and auth_uid != target_uid:
+            raise HTTPException(403, "该账号为注册用户，请先登录本人账号再操作")
+        cur.execute(
+            "DELETE FROM user_behaviors WHERE user_id = %s AND item_id = %s AND behavior_type = 'dislike'",
+            (target_uid, item_id),
+        )
+        removed = cur.rowcount
+    _dashboard_cache["at"] = 0.0
+    return {"success": True, "user_id": target_uid, "item_id": item_id, "removed": removed}
 
 
 # ----------------------------------------------------------------------------
@@ -1712,6 +2164,7 @@ def get_cart(auth_uid: str = Depends(require_user_id)):
 @app.put("/api/cart/{item_id}")
 def put_cart_item(item_id: str, body: CartPutIn, auth_uid: str = Depends(require_user_id)):
     _ensure_auth()
+    _ensure_behaviors()
     ts = now_ms()
     with get_cursor(commit=True) as cur:
         if body.qty <= 0:
@@ -1729,6 +2182,7 @@ def put_cart_item(item_id: str, body: CartPutIn, auth_uid: str = Depends(require
                 """,
                 (auth_uid, item_id, min(99, body.qty), ts),
             )
+            _record_behavior(cur, auth_uid, item_id, "cart", meta={"qty": min(99, body.qty)}, ts=ts)
         items = _fetch_cart_items(cur, auth_uid)
     return to_native({"items": items})
 
@@ -1736,6 +2190,7 @@ def put_cart_item(item_id: str, body: CartPutIn, auth_uid: str = Depends(require
 @app.post("/api/cart/sync")
 def sync_cart(body: CartSyncIn, auth_uid: str = Depends(require_user_id)):
     _ensure_auth()
+    _ensure_behaviors()
     ts = now_ms()
     with get_cursor(commit=True) as cur:
         if body.items:
@@ -1757,6 +2212,7 @@ def sync_cart(body: CartSyncIn, auth_uid: str = Depends(require_user_id)):
                     """,
                     (auth_uid, iid, qty, ts),
                 )
+                _record_behavior(cur, auth_uid, iid, "cart", meta={"qty": qty, "source": "sync"}, ts=ts)
         items = _fetch_cart_items(cur, auth_uid)
     return to_native({"items": items})
 
@@ -1875,6 +2331,7 @@ def delete_address(addr_id: int, auth_uid: str = Depends(require_user_id)):
 @app.post("/api/orders")
 def create_order(body: OrderIn, auth_uid: str = Depends(require_user_id)):
     _ensure_auth()
+    _ensure_behaviors()
     ts = now_ms()
     order_id = f"ORD{time.strftime('%Y%m%d')}{secrets.token_hex(4).upper()}"
     with get_cursor(commit=True) as cur:
@@ -1981,15 +2438,14 @@ def create_order(body: OrderIn, auth_uid: str = Depends(require_user_id)):
                     line["qty"],
                 ),
             )
-            # 自动回流隐式正反馈 purchase，驱动后续推荐实时更新
-            cur.execute(
-                """
-                INSERT INTO interactions (user_id, item_id, rating, action_type, is_fav, timestamp)
-                VALUES (%s, %s, 5.0, 'purchase', FALSE, %s)
-                ON CONFLICT (user_id, item_id) DO UPDATE
-                SET rating = 5.0, action_type = 'purchase', timestamp = EXCLUDED.timestamp
-                """,
-                (auth_uid, line["item_id"], ts),
+            # v3.0 信号解耦：下单只写入隐式购买事件 buy，不再向 interactions 伪造 rating=5.0
+            _record_behavior(
+                cur,
+                user_id=auth_uid,
+                item_id=line["item_id"],
+                behavior_type="buy",
+                meta={"order_id": order_id, "qty": line["qty"], "unit_price": line["unit_price"]},
+                ts=ts,
             )
 
         # 4. 清理已结算购物车

@@ -189,8 +189,6 @@ def validate_preferences(categories: Optional[list[str]]) -> list[str]:
         if c not in seen:
             seen.add(c)
             deduped.append(c)
-    if len(deduped) > 3:
-        raise HTTPException(422, "最多选择 3 个兴趣偏好分类")
     return deduped
 
 

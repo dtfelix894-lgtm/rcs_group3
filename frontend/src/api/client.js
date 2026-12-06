@@ -133,3 +133,45 @@ export function apiUpdatePassword(oldPassword, newPassword) {
 export function apiDeleteAccount() {
   return api('/api/auth/me', { method: 'DELETE' })
 }
+
+// v3.0 隐式多行为事件流与意图分析 API
+export function apiReportBehavior(payload) {
+  return api('/api/behaviors', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function apiReportBehaviorBeacon(payload) {
+  const bodyStr = JSON.stringify({ events: [payload] })
+  const token = localStorage.getItem('recsys_token')
+  // 已登录态使用 keepalive fetch 保留 Authorization 头；非登录体验账号优先使用 sendBeacon
+  if (!token && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+    try {
+      const blob = new Blob([bodyStr], { type: 'text/plain;charset=UTF-8' })
+      if (navigator.sendBeacon('/api/behaviors/batch', blob)) return
+    } catch {
+      // fallback to keepalive fetch
+    }
+  }
+  const headers = { 'Content-Type': 'application/json' }
+  if (token) headers.Authorization = `Bearer ${token}`
+  fetch('/api/behaviors/batch', {
+    method: 'POST',
+    headers,
+    body: bodyStr,
+    keepalive: true,
+  }).catch(() => {})
+}
+
+export function apiUndoDislike(itemId, userId) {
+  const params = new URLSearchParams()
+  if (userId) params.set('user_id', userId)
+  return api(`/api/behaviors/dislike/${encodeURIComponent(itemId)}?${params}`, {
+    method: 'DELETE',
+  })
+}
+
+export function apiUserBehaviorSummary(userId, days = 30) {
+  return api(`/api/users/${encodeURIComponent(userId)}/behavior-summary?days=${encodeURIComponent(days)}`)
+}

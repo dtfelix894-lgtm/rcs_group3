@@ -1,0 +1,26 @@
+# 必须完整包含 .gitignore 中的大文件与本地配置（Vercel 存在 .vercelignore 时不再自动合并 .gitignore）
+config.py
+config/config.py
+*.csv
+*.gz
+data/raw/
+data/cleaned/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.idea/
+.vscode/
+.vercel
+.env*
+node_modules/
+frontend/node_modules/
+
+# 排除非运行时目录，减小 Serverless 包体积并避免 Word 锁文件干扰
+docs/
+frontend/
+scripts/
+tests/
+*.bat
+推荐系统演示.py
+~$*

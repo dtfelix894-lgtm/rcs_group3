@@ -414,6 +414,8 @@ import {
   titleLang,
   toast,
   toggleCompare,
+  trackBehavior,
+  trackBehaviorBeacon,
 } from '../stores/appStore'
 
 const route = useRoute()
@@ -430,6 +432,24 @@ const hoverStar = ref(0)
 const submitting = ref(false)
 const zoomOpen = ref(false)
 let overlayHeld = false
+let pvItemId = ''
+let pvEnterAt = 0
+let pvFlushed = false
+
+function flushPvDwell() {
+  if (!pvItemId || !pvEnterAt || pvFlushed) return
+  const dwell = Math.max(0, Date.now() - pvEnterAt)
+  pvFlushed = true
+  if (dwell >= 200) {
+    trackBehaviorBeacon(pvItemId, 'pv', { dwell_ms: dwell, meta: { source: 'detail_dwell' } })
+  }
+}
+
+function onVisibilityChange() {
+  if (document.visibilityState === 'hidden') {
+    flushPvDwell()
+  }
+}
 
 const matchedRecReason = computed(() => {
   if (!detail.value) return null
@@ -484,10 +504,13 @@ function onEscZoom(e) {
 
 onMounted(() => {
   window.addEventListener('keydown', onEscZoom)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 
 onBeforeUnmount(() => {
+  flushPvDwell()
   window.removeEventListener('keydown', onEscZoom)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (overlayHeld) {
     popOverlay()
     overlayHeld = false
@@ -509,6 +532,12 @@ async function loadRatingStats(itemId) {
 
 async function loadProduct(itemId) {
   if (!itemId) return
+  if (pvItemId && pvItemId !== itemId) {
+    flushPvDwell()
+  }
+  pvItemId = itemId
+  pvEnterAt = Date.now()
+  pvFlushed = false
   loadError.value = ''
   const cached = getPrefetchedProduct(itemId)
   if (cached) {
@@ -529,6 +558,8 @@ async function loadProduct(itemId) {
     ])
     detail.value = d
     recordRecentlyViewed(d)
+    // 无感上报首屏 pv，确保用户切回首页即可触发实时意图推荐
+    trackBehavior(itemId, 'pv', { dwell_ms: 0, meta: { source: 'detail_open', sub_category: d.sub_category || '' } })
     similar.value = (s.items || []).map((it) => ({
       ...it,
       reason:
@@ -590,7 +621,7 @@ function toggleWishlist() {
     submitInteraction({ action_type: 'unfav' }, '已从心愿单移除，推荐列表已同步更新')
   } else {
     submitInteraction(
-      { rating: 5.0, action_type: 'fav' },
+      { action_type: 'fav' },
       '已加入心愿单！首页「猜你喜欢」推荐列表已为您实时更新'
     )
   }

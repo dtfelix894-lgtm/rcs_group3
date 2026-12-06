@@ -284,6 +284,101 @@ def main():
     print(f"  重置结果: {rst}")
 
     test_auth_flow()
+    test_v3_dual_track_behaviors()
+
+
+def test_v3_dual_track_behaviors():
+    hr("10. 测试 v3.0 显式 + 隐式多行为双轨融合引擎（pv/cart/dislike/去抖/调权）")
+    uid = "cold_start_user"
+    try:
+        # 1) 重置 cold_start_user，确保进入纯冷启动
+        check(requests.delete(f"{BASE_URL}/api/users/{uid}/interactions", timeout=10), "v3/reset_start")
+        rec0 = check(requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=12", timeout=10), "v3/cold_start")
+        assert rec0["is_cold_start"] is True, "重置后应处于冷启动"
+
+        hot = check(requests.get(f"{BASE_URL}/api/products/hot?limit=6", timeout=10), "v3/hot_seeds")
+        item_a, item_b = hot[0]["item_id"], hot[1]["item_id"]
+
+        # 2) 上报 1 次初始 pv(dwell_ms=0) + 30s 内 Beacon 回写 dwell_ms=15000（验证去重合并）
+        ev1 = check(
+            requests.post(
+                f"{BASE_URL}/api/behaviors",
+                json={"user_id": uid, "item_id": item_a, "behavior_type": "pv", "dwell_ms": 0, "session_id": "s_test"},
+                timeout=10,
+            ),
+            "v3/pv_open",
+        )
+        # 模拟 sendBeacon text/plain 批量上报
+        beacon_res = requests.post(
+            f"{BASE_URL}/api/behaviors/batch",
+            data=f'{{"events":[{{"user_id":"{uid}","item_id":"{item_a}","behavior_type":"pv","dwell_ms":15000,"session_id":"s_test"}}]}}',
+            headers={"Content-Type": "text/plain;charset=UTF-8"},
+            timeout=10,
+        )
+        assert beacon_res.status_code == 200 and beacon_res.json()["accepted"] == 1, f"Beacon 上报失败: {beacon_res.text}"
+
+        # 3) 校验行为漏斗摘要：应合并为 1 条有效 pv 且 dwell_ms=15000
+        summ = check(requests.get(f"{BASE_URL}/api/users/{uid}/behavior-summary?days=30", timeout=10), "v3/summary_pv")
+        assert summ["funnel"]["pv"] == 1 and summ["funnel"]["effective_pv"] == 1, f"30s 内 pv 应合并为 1 条有效浏览: {summ}"
+        assert summ["avg_pv_dwell_ms"] >= 15000
+        print(f"  [1] 详情页 pv + Beacon 停留合并通过: pv={summ['funnel']['pv']}, eff_pv={summ['funnel']['effective_pv']}, dwell={summ['avg_pv_dwell_ms']}ms")
+
+        # 4) 零评分秒破冷启动：仅靠 1 次深度浏览即触发双轨个性化 + 实时会话脉冲
+        rec_pv = check(requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=12", timeout=10), "v3/rec_after_pv")
+        assert rec_pv["is_cold_start"] is False, "深度浏览后应立即退出冷启动"
+        assert rec_pv["pipeline_info"]["session_boost_active"] is True
+        assert rec_pv["pipeline_info"]["implicit_seed_count"] >= 1
+        assert any(it["reason"].startswith("👀") for it in rec_pv["items"]), f"期望出现 👀 浏览推荐理由: {[it['reason'] for it in rec_pv['items'][:3]]}"
+        print(f"  [2] 零评分秒破冷启动通过: mode={rec_pv['pipeline_info']['mode']}, 首条理由={rec_pv['items'][0]['reason']}")
+
+        # 5) 再为 item_b 上报 cart，验证加购强意图（权重 3.0）与在线权重覆盖参数
+        check(
+            requests.post(
+                f"{BASE_URL}/api/behaviors",
+                json={"user_id": uid, "item_id": item_b, "behavior_type": "cart", "session_id": "s_test"},
+                timeout=10,
+            ),
+            "v3/cart_event",
+        )
+        rec_cart = check(
+            requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=12&w_pv=0.5&w_cart=5.0", timeout=10),
+            "v3/rec_after_cart_weighted",
+        )
+        assert rec_cart["pipeline_info"]["behavior_weights"]["cart"] == 5.0
+        assert rec_cart["pipeline_info"]["behavior_weights"]["pv"] == 0.5
+        assert any(it["reason"].startswith("🛒") for it in rec_cart["items"]), "期望加购高权重下出现 🛒 推荐理由"
+        print(f"  [3] 加购意图与在线权重调优通过: weights={rec_cart['pipeline_info']['behavior_weights']}, 首条={rec_cart['items'][0]['reason']}")
+
+        # 6) 一键不感兴趣 (dislike) 屏蔽 + 撤销闭环
+        target_dislike = rec_cart["items"][0]["item_id"]
+        check(
+            requests.post(
+                f"{BASE_URL}/api/behaviors",
+                json={"user_id": uid, "item_id": target_dislike, "behavior_type": "dislike", "session_id": "s_test"},
+                timeout=10,
+            ),
+            "v3/dislike",
+        )
+        rec_dis = check(requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=12", timeout=10), "v3/rec_after_dislike")
+        assert target_dislike not in {it["item_id"] for it in rec_dis["items"]}, "不感兴趣商品必须立即屏蔽"
+        assert rec_dis["pipeline_info"]["dislike_suppressed_count"] >= 1
+        undo = check(
+            requests.delete(f"{BASE_URL}/api/behaviors/dislike/{target_dislike}?user_id={uid}", timeout=10),
+            "v3/undo_dislike",
+        )
+        assert undo["removed"] == 1
+        print(f"  [4] 一键不感兴趣屏蔽与撤销闭环通过: disliked={target_dislike}, removed={undo['removed']}")
+
+        # 7) Dashboard 全站行为漏斗字段校验
+        dash_v3 = check(requests.get(f"{BASE_URL}/api/dashboard/overview?refresh=true", timeout=120), "v3/dashboard_behaviors")
+        assert "behaviors" in dash_v3 and dash_v3["behaviors"]["total"] >= 2
+        print(f"  [5] Dashboard 行为漏斗聚合通过: {dash_v3['behaviors']['funnel']}")
+    finally:
+        # 恢复 cold_start_user 干净状态，确保下次演示从 0 开始
+        rst = check(requests.delete(f"{BASE_URL}/api/users/{uid}/interactions", timeout=10), "v3/reset_cleanup")
+        rec_clean = check(requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=6", timeout=10), "v3/verify_clean")
+        assert rec_clean["is_cold_start"] is True, "清理后应恢复冷启动状态"
+        print(f"  [6] 清理恢复冷启动通过: deleted_behaviors={rst.get('deleted_behaviors', 0)}")
 
 
 def test_auth_flow():
@@ -547,7 +642,7 @@ def test_auth_flow():
         check(requests.delete(f"{BASE_URL}/api/addresses/{a1['id']}", headers=headers, timeout=10), "addresses/delete")
         print(f"  [12.3] 地址簿 CRUD 通过: 保留默认地址 id={a2['id']}")
 
-        # 12.4) 模拟订单结算 + 购物车清空 + purchase 反馈回流
+        # 12.4) 模拟订单结算 + 购物车清空 + v3.0 buy 隐式解耦回流（不再伪造 rating=5.0）
         order_res = check(
             requests.post(
                 f"{BASE_URL}/api/orders",
@@ -563,8 +658,32 @@ def test_auth_flow():
         orders_list = check(requests.get(f"{BASE_URL}/api/orders", headers=headers, timeout=10), "orders/list")
         assert any(o["order_id"] == order_res["order_id"] and len(o["items"]) == 1 for o in orders_list["items"])
         hist_after = check(requests.get(f"{BASE_URL}/api/users/{uid}/history", timeout=10), "history/after_order")
-        assert any(it["item_id"] == hot2[0]["item_id"] and it["user_action"] == "purchase" for it in hist_after["items"])
-        print(f"  [12.4] 订单结算闭环通过: order_id={order_res['order_id']}, 已自动写入 purchase 反馈")
+        bought_row = next((it for it in hist_after["items"] if it["item_id"] == hot2[0]["item_id"]), None)
+        assert bought_row is not None and bought_row["user_action"] == "purchase", f"足迹应包含已购商品: {hist_after['items']}"
+        assert bought_row["user_rating"] is None, f"v3.0 解耦要求下单不再伪造 5.0 评分，实际: {bought_row['user_rating']}"
+        prod_after_buy = check(
+            requests.get(f"{BASE_URL}/api/products/{hot2[0]['item_id']}?user_id={uid}", timeout=10),
+            "product/after_buy_no_fake_rating",
+        )
+        assert prod_after_buy["user_rating"] is None, "下单后商品详情页应保持未评分状态"
+
+        # 验证已购商品打 1 星差评时，负反馈护栏优先覆盖正向 buy 信号
+        check(
+            requests.post(
+                f"{BASE_URL}/api/interactions",
+                headers=headers,
+                json={"user_id": uid, "item_id": hot2[0]["item_id"], "rating": 1.0, "action_type": "rate"},
+                timeout=10,
+            ),
+            "auth/low_rating_after_buy",
+        )
+        rec_after_neg = check(
+            requests.get(f"{BASE_URL}/api/recommend/user/{uid}?limit=12", timeout=10),
+            "recommend/neg_override_buy",
+        )
+        assert rec_after_neg["pipeline_info"]["neg_suppressed_count"] >= 1
+        assert hot2[0]["item_id"] not in {it["item_id"] for it in rec_after_neg["items"]}
+        print(f"  [12.4] 订单解耦与低分覆盖护栏通过: order_id={order_res['order_id']}, user_rating=None, 1星差评成功触发负反馈抑制")
 
         # 13) DELETE /api/auth/me 注销并验证旧 token 失效
         del_me = check(requests.delete(f"{BASE_URL}/api/auth/me", headers=headers, timeout=10), "auth/delete_me")

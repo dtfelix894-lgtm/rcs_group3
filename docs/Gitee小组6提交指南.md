@@ -64,7 +64,7 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 robocopy $src $dst /E /XD .git .venv venv .idea __pycache__ .vercel node_modules docs /XF config.py .env .env.local .env.* `
   /NFL /NDL /NJH /NJS /nc /ns /np
 New-Item -ItemType Directory -Force -Path "$dst\docs" | Out-Null
-Copy-Item "$src\docs\项目实践报告.md" "$dst\docs\" -Force
+Copy-Item "$src\docs\项目实践报告.md", "$src\docs\第6组项目实践报告.docx", "$src\docs\数据预处理代码分析.docx" "$dst\docs\" -Force
 # 注意保留 data\eval_results.json、data\ranker_weights.json 与 static\ 构建产物；大体积 CSV 与 gz 压缩包不要提交：
 Remove-Item "$dst\data\cleaned\*.csv", "$dst\data\raw\*.gz" -ErrorAction SilentlyContinue
 

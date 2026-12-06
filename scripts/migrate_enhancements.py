@@ -80,6 +80,27 @@ CREATE TABLE IF NOT EXISTS order_items (
 );
 CREATE INDEX IF NOT EXISTS idx_order_items_oid ON order_items (order_id);
 
+-- 允许 interactions.rating 为空，支持仅收藏(fav)不伪造显式评分
+ALTER TABLE interactions ALTER COLUMN rating DROP NOT NULL;
+
+-- 隐式多行为事件流表（v3.0：与显式评分 interactions 解耦）
+CREATE TABLE IF NOT EXISTS user_behaviors (
+    id BIGSERIAL PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL,
+    item_id VARCHAR(32) NOT NULL,
+    behavior_type VARCHAR(16) NOT NULL CHECK (behavior_type IN ('pv', 'fav', 'cart', 'buy', 'dislike')),
+    dwell_ms INT NOT NULL DEFAULT 0 CHECK (dwell_ms >= 0),
+    session_id VARCHAR(64) DEFAULT '',
+    meta JSONB DEFAULT '{}'::jsonb,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_behaviors_uid_time
+    ON user_behaviors (user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_behaviors_uid_type_time
+    ON user_behaviors (user_id, behavior_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_user_behaviors_item_type
+    ON user_behaviors (item_id, behavior_type);
+
 -- 评测结果表（若尚未由 evaluate.py 创建则先建表再补充增量列）
 CREATE TABLE IF NOT EXISTS eval_results (
     algorithm VARCHAR(32) NOT NULL,
@@ -126,7 +147,7 @@ def main():
                 SELECT indexname
                 FROM pg_indexes
                 WHERE schemaname = 'public'
-                  AND tablename IN ('products', 'user_addresses', 'orders', 'order_items')
+                  AND tablename IN ('products', 'user_addresses', 'orders', 'order_items', 'user_behaviors')
                   AND indexname IN (
                       'idx_products_title_zh_trgm',
                       'idx_products_title_trgm',
@@ -135,7 +156,10 @@ def main():
                       'idx_products_price_not_null',
                       'idx_user_addresses_uid',
                       'idx_orders_uid_time',
-                      'idx_order_items_oid'
+                      'idx_order_items_oid',
+                      'idx_user_behaviors_uid_time',
+                      'idx_user_behaviors_uid_type_time',
+                      'idx_user_behaviors_item_type'
                   )
                 ORDER BY indexname;
                 """
@@ -146,7 +170,7 @@ def main():
                 SELECT table_name
                 FROM information_schema.tables
                 WHERE table_schema = 'public'
-                  AND table_name IN ('user_cart', 'user_addresses', 'orders', 'order_items')
+                  AND table_name IN ('user_cart', 'user_addresses', 'orders', 'order_items', 'user_behaviors')
                 ORDER BY table_name;
                 """
             )

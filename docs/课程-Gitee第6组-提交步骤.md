@@ -43,9 +43,9 @@ robocopy $src $dst /E `
   /XF config.py .env .env.local .env.* `
   /NFL /NDL /NJH /NJS /nc /ns /np
 
-# 仅从本机拷贝《项目实践报告》（不拷贝 docs 下其余文件）
+# 从本机拷贝核心项目报告与数据预处理代码分析文档（不拷贝 docs 下其余草稿/指南文件）
 New-Item -ItemType Directory -Force -Path "$dst\docs" | Out-Null
-Copy-Item "$src\docs\项目实践报告.md" "$dst\docs\" -Force
+Copy-Item "$src\docs\项目实践报告.md", "$src\docs\第6组项目实践报告.docx", "$src\docs\数据预处理代码分析.docx" "$dst\docs\" -Force
 
 # 保留 data\eval_results.json、data\ranker_weights.json 与 static\；删掉大体积 CSV 与原始压缩包：
 Remove-Item "$dst\data\cleaned\*.csv", "$dst\data\raw\*.gz" -ErrorAction SilentlyContinue

@@ -108,22 +108,27 @@
         </span>
       </div>
 
-      <!-- 推荐理由说明 -->
+      <!-- 推荐理由说明 + 一键不感兴趣 -->
       <div
         v-if="showReason && displayReason(item)"
         class="mt-2 pt-2 border-t border-dashed border-[#E7E7E7]"
       >
         <div
           class="text-[11px] leading-snug px-2 py-1 rounded-[3px]"
-          :class="
-            displayReason(item).startsWith('🎯')
-              ? 'bg-[#FFF5EE] text-[#C7511F] border border-[#FAD8C4]'
-              : displayReason(item).startsWith('💡')
-              ? 'bg-[#F0F8FF] text-[#007185] border border-[#CFE7F0]'
-              : 'bg-[#FEF8F2] text-[#8D4B00] border border-[#F5DFC2]'
-          "
+          :class="reasonToneClass"
         >
           {{ displayReason(item) }}
+        </div>
+        <div v-if="showDismiss" class="mt-1 flex justify-end">
+          <button
+            type="button"
+            @click.stop="emit('dismiss', item)"
+            class="text-[10px] text-[#767676] hover:text-[#C40000] hover:underline px-1 py-0.5 transition-colors"
+            title="隐藏该商品，并降低同品牌及相似商品推荐权重"
+            aria-label="不感兴趣，减少此类推荐"
+          >
+            ✕ 不感兴趣
+          </button>
         </div>
       </div>
 
@@ -174,9 +179,23 @@ const props = defineProps({
   compact: { type: Boolean, default: false },
   viewMode: { type: String, default: 'grid' },
   showReason: { type: Boolean, default: false },
+  showDismiss: { type: Boolean, default: false },
   showAddCart: { type: Boolean, default: false },
   showHotScore: { type: Boolean, default: false },
   rankBadge: { type: String, default: '' },
+})
+
+const emit = defineEmits(['dismiss'])
+
+const reasonToneClass = computed(() => {
+  const txt = displayReason(props.item)
+  if (txt.startsWith('🛒')) return 'bg-[#FFF7E6] text-[#9A4B00] border border-[#F5D29A]'
+  if (txt.startsWith('👀')) return 'bg-[#EEF8FA] text-[#00667A] border border-[#BEE3EC]'
+  if (txt.startsWith('💖')) return 'bg-[#FFF0F4] text-[#A61B4D] border border-[#F7C6D6]'
+  if (txt.startsWith('🛍️')) return 'bg-[#EDF9F4] text-[#066B53] border border-[#BCE5D4]'
+  if (txt.startsWith('🎯')) return 'bg-[#FFF5EE] text-[#C7511F] border border-[#FAD8C4]'
+  if (txt.startsWith('💡') || txt.startsWith('⭐')) return 'bg-[#F0F8FF] text-[#007185] border border-[#CFE7F0]'
+  return 'bg-[#FEF8F2] text-[#8D4B00] border border-[#F5DFC2]'
 })
 
 const imgLoaded = ref(false)

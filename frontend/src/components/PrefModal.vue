@@ -18,7 +18,7 @@
 
         <h3 class="text-lg font-bold text-[#0F1111]">我的美妆兴趣偏好</h3>
         <p class="text-xs text-[#565959] mt-1">
-          最多选择 3 个美妆子分类（已选 {{ draft.length }} / 3），用于冷启动精选与推荐补充
+          可任选多个美妆子分类（已选 {{ draft.length }} 个），用于冷启动精选与推荐补充
         </p>
 
         <div class="flex flex-wrap gap-2 mt-4">
@@ -27,8 +27,7 @@
             :key="'pm-' + cat"
             type="button"
             @click="toggle(cat)"
-            :disabled="!draft.includes(cat) && draft.length >= 3"
-            class="px-3 py-1.5 rounded-full text-xs font-medium border transition disabled:opacity-40 disabled:cursor-not-allowed"
+            class="px-3 py-1.5 rounded-full text-xs font-medium border transition"
             :class="
               draft.includes(cat)
                 ? 'bg-[#232F3E] text-white border-[#232F3E]'
@@ -96,7 +95,7 @@ function toggle(cat) {
   const idx = draft.value.indexOf(cat)
   if (idx >= 0) {
     draft.value.splice(idx, 1)
-  } else if (draft.value.length < 3) {
+  } else {
     draft.value.push(cat)
   }
 }

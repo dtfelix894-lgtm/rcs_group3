@@ -211,7 +211,7 @@
       <!-- ============ 注册第 2 步：兴趣冷启动引导 ============ -->
       <div v-else class="space-y-4">
         <p class="text-xs text-[#565959] leading-relaxed">
-          选择 1~3 个您最关注的美妆品类（已选 <b>{{ regForm.prefs.length }} / 3</b>），我们将为您精准解决新用户冷启动推荐问题：
+          任选您关注的美妆品类（已选 <b>{{ regForm.prefs.length }}</b> 个，可自由多选），我们将为您精准解决新用户冷启动推荐问题：
         </p>
 
         <div class="flex flex-wrap gap-2">
@@ -220,8 +220,7 @@
             :key="'rc-' + cat"
             type="button"
             @click="togglePref(cat)"
-            :disabled="!regForm.prefs.includes(cat) && regForm.prefs.length >= 3"
-            class="px-3 py-1.5 rounded-full text-xs font-medium border transition disabled:opacity-40 disabled:cursor-not-allowed"
+            class="px-3 py-1.5 rounded-full text-xs font-medium border transition"
             :class="
               regForm.prefs.includes(cat)
                 ? 'bg-[#232F3E] text-white border-[#232F3E]'
@@ -450,7 +449,7 @@ function togglePref(cat) {
   const idx = regForm.prefs.indexOf(cat)
   if (idx >= 0) {
     regForm.prefs.splice(idx, 1)
-  } else if (regForm.prefs.length < 3) {
+  } else {
     regForm.prefs.push(cat)
   }
 }

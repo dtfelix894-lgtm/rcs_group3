@@ -77,8 +77,16 @@
               {{ primaryTitle(h) }}
             </router-link>
             <div class="mt-1 flex items-center gap-2 text-xs">
-              <StarRating :rating="h.user_rating" />
-              <span class="text-[#565959]">{{ h.user_rating }} 星</span>
+              <template v-if="h.user_rating != null">
+                <StarRating :rating="h.user_rating" />
+                <span class="text-[#565959]">{{ h.user_rating }} 星</span>
+              </template>
+              <span
+                v-else
+                class="px-1.5 py-0.5 rounded bg-[#F0F2F2] text-[#565959] text-[10px] border border-[#D5D9D9]"
+              >
+                {{ h.user_action === 'cart' ? '已加购' : h.user_action === 'purchase' ? '已购买' : h.user_action === 'fav' ? '心愿收藏' : '浏览足迹' }}
+              </span>
               <span v-if="h.is_fav" class="px-1.5 py-0.5 rounded bg-[#FFF5EE] text-[#C7511F] text-[10px] border border-[#FAD8C4]">
                 已收藏
               </span>
@@ -155,6 +163,9 @@ async function loadHistory() {
     const data = await api(`/api/users/${encodeURIComponent(currentUserId.value)}/history?limit=50`)
     history.total = data.total
     history.items = data.items
+    if (typeof data.total === 'number') {
+      setUserCount(data.total, currentUserId.value)
+    }
   } catch (e) {
     toast('足迹加载失败：' + e.message, 'error')
   } finally {

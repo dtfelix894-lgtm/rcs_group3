@@ -65,20 +65,28 @@
     <AsyncLabDashboardModal v-if="labLoaded" />
     <CompareDrawer />
 
-    <!-- 全局 Toast -->
+    <!-- 全局 Toast（支持交互式撤销按钮） -->
     <div class="fixed top-20 right-4 z-[70] space-y-2 pointer-events-none">
       <transition-group name="toast">
         <div
           v-for="t in toasts"
           :key="t.id"
-          class="px-4 py-2.5 rounded-[4px] shadow-lg text-xs sm:text-sm max-w-sm border pointer-events-auto"
+          class="px-4 py-2.5 rounded-[4px] shadow-lg text-xs sm:text-sm max-w-sm border pointer-events-auto flex items-center justify-between gap-3"
           :class="
             t.type === 'error'
               ? 'bg-[#C40000] text-white border-[#990000]'
               : 'bg-[#232F3E] text-white border-[#131921]'
           "
         >
-          {{ t.msg }}
+          <span>{{ t.msg }}</span>
+          <button
+            v-if="t.action"
+            type="button"
+            @click="() => { t.action.onClick?.(); dismissToast(t.id) }"
+            class="px-2 py-0.5 rounded bg-[#FFD814] text-[#0F1111] font-semibold text-xs hover:bg-[#F7CA00] shrink-0"
+          >
+            {{ t.action.label }}
+          </button>
         </div>
       </transition-group>
     </div>
@@ -113,6 +121,7 @@ import {
   compareDrawerOpen,
   compareIds,
   demoUserModalOpen,
+  dismissToast,
   drawerOpen,
   hasBlockingModal,
   initApp,

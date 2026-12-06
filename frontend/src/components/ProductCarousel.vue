@@ -51,8 +51,10 @@
             :item="item"
             compact
             :show-reason="showReason"
+            :show-dismiss="showDismiss"
             :show-add-cart="showAddCart"
             :rank-badge="topBadges && idx < 3 ? `热销 #${idx + 1}` : ''"
+            @dismiss="emit('dismiss', $event)"
           />
         </template>
       </div>
@@ -84,9 +86,12 @@ defineProps({
   moreTo: { type: [String, Object], default: null },
   moreLabel: { type: String, default: '查看更多' },
   showReason: { type: Boolean, default: false },
+  showDismiss: { type: Boolean, default: false },
   showAddCart: { type: Boolean, default: false },
   topBadges: { type: Boolean, default: false },
 })
+
+const emit = defineEmits(['dismiss'])
 
 const trackRef = ref(null)
 

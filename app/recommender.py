@@ -35,6 +35,17 @@ POSITIVE_THRESHOLD = 3.5
 NEGATIVE_THRESHOLD = 2.5
 HISTORY_WINDOW = 20
 STAGE1_LIMIT = 80
+SESSION_WINDOW_SECONDS = 1800.0  # 30 分钟实时会话窗口
+SESSION_BOOST_MULT = 1.35
+CART_UNPAID_BOOST_MULT = 1.25
+DISLIKE_HALF_LIFE_DAYS = 7.0
+
+DEFAULT_BEHAVIOR_WEIGHTS = {
+    "pv": 1.0,
+    "fav": 2.0,
+    "cart": 3.0,
+    "buy": 4.0,
+}
 
 REASON_COLD_START = "🔥 全站高分热销精选（冷启动推荐）"
 REASON_FILL = "🔥 全站高分热销精选（为您补充）"
@@ -394,38 +405,201 @@ def _interleave_exploration(main_items: list[dict], explore_items: list[dict], l
     return result[:limit]
 
 
+def _pv_dwell_factor(dwell_ms: Any) -> float:
+    """将详情页停留时长映射为浏览信号置信度：过滤 <3s 秒关误点，奖励 >=10s 深度浏览。"""
+    try:
+        ms = int(dwell_ms or 0)
+    except Exception:
+        ms = 0
+    if ms <= 0:
+        return 0.70
+    if ms < 3000:
+        return 0.30
+    if ms >= 10000:
+        return 1.15
+    return 1.00
+
+
+def _resolve_behavior_weights(overrides: Optional[dict[str, float]]) -> dict[str, float]:
+    weights = dict(DEFAULT_BEHAVIOR_WEIGHTS)
+    if not overrides:
+        return weights
+    for k in ("pv", "fav", "cart", "buy"):
+        if k in overrides and overrides[k] is not None:
+            try:
+                weights[k] = round(min(10.0, max(0.0, float(overrides[k]))), 3)
+            except Exception:
+                pass
+    return weights
+
+
+def _safe_fetch_user_behaviors(cur, user_id: str) -> list[dict]:
+    """读取用户隐式行为流（表尚未迁移时安全回退空列表）。"""
+    try:
+        cur.execute(
+            "SELECT item_id, behavior_type, dwell_ms, session_id, created_at "
+            "FROM user_behaviors WHERE user_id = %s ORDER BY created_at DESC LIMIT 300",
+            (user_id,),
+        )
+        return cur.fetchall()
+    except Exception:
+        return []
+
+
+def _safe_fetch_user_cart(cur, user_id: str) -> list[dict]:
+    """读取用户云端未结算购物车（表不存在时安全回退空列表）。"""
+    try:
+        cur.execute(
+            "SELECT item_id, qty, updated_at FROM user_cart "
+            "WHERE user_id = %s ORDER BY updated_at DESC LIMIT 50",
+            (user_id,),
+        )
+        return cur.fetchall()
+    except Exception:
+        return []
+
+
+def _explicit_rating_strength(rating: float) -> float:
+    """将 3.5~5.0 星显式好评映射至与隐式权重同量纲的偏好强度 [1.5, 4.0]。"""
+    clamped = min(5.0, max(POSITIVE_THRESHOLD, float(rating)))
+    return 1.5 + 2.5 * ((clamped - POSITIVE_THRESHOLD) / (5.0 - POSITIVE_THRESHOLD))
+
+
 def recommend_for_user(
     cur,
     user_id: str,
     limit: int = 12,
     prefs: Optional[list[str]] = None,
+    behavior_weights: Optional[dict[str, float]] = None,
 ) -> dict[str, Any]:
-    """执行完整两阶段个性化在线推荐（或冷启动/Thompson探索分支）。"""
+    """执行 v3.0 双轨融合两阶段个性化在线推荐（隐式多行为实时意图 + 显式评分口碑与负反馈护栏）。"""
     prefs = list(prefs or [])
+    b_weights = _resolve_behavior_weights(behavior_weights)
     model, weights_source = load_ranker_weights()
     exploration_rate = model["exploration_rate"]
     mmr_lambda = model["mmr_lambda"]
 
+    # 1. 并行收集三源信号：显式 interactions + 隐式事件流 user_behaviors + 未结算 user_cart
     cur.execute(
         "SELECT item_id, rating::float8 AS rating, action_type, is_fav, timestamp "
         "FROM interactions WHERE user_id = %s ORDER BY timestamp DESC LIMIT 200",
         (user_id,),
     )
     history = cur.fetchall()
-    interacted = {h["item_id"] for h in history}
-    positives_all = [
-        h for h in history
-        if (h["rating"] is not None and h["rating"] >= POSITIVE_THRESHOLD)
-        or h["is_fav"]
-        or h["action_type"] == "purchase"
-    ]
-    negatives = [
-        h for h in history
-        if h["rating"] is not None and h["rating"] <= NEGATIVE_THRESHOLD and not h["is_fav"]
-    ][:15]
+    behaviors = _safe_fetch_user_behaviors(cur, user_id)
+    cart_rows = _safe_fetch_user_cart(cur, user_id)
+
+    cart_map: dict[str, dict] = {r["item_id"]: r for r in cart_rows}
+    interacted = (
+        {h["item_id"] for h in history}
+        | {b["item_id"] for b in behaviors}
+        | set(cart_map.keys())
+    )
+
+    # 2. 按 item_id 聚合显式、隐式与负反馈事件
+    explicit_pos_map: dict[str, dict] = {}
+    explicit_neg_map: dict[str, dict] = {}
+    legacy_fav_buy_map: dict[str, dict] = {}
+    for h in history:
+        iid = h["item_id"]
+        ts_sec = _ts_to_seconds(h.get("timestamp"))
+        r_val = h.get("rating")
+        if r_val is not None and r_val <= NEGATIVE_THRESHOLD and not h["is_fav"]:
+            explicit_neg_map[iid] = {
+                "item_id": iid,
+                "source": "low_rating",
+                "rating": float(r_val),
+                "ts": ts_sec,
+            }
+        elif r_val is not None and r_val >= POSITIVE_THRESHOLD:
+            explicit_pos_map[iid] = {
+                "item_id": iid,
+                "rating": float(r_val),
+                "is_fav": bool(h["is_fav"]),
+                "action_type": h["action_type"],
+                "ts": ts_sec,
+            }
+        if h["is_fav"] or h["action_type"] == "purchase":
+            legacy_fav_buy_map[iid] = {
+                "is_fav": bool(h["is_fav"]),
+                "is_purchase": h["action_type"] == "purchase",
+                "ts": ts_sec,
+            }
+
+    # 聚合隐式行为流（区分正反馈 pv/fav/cart/buy 与显式不感兴趣 dislike）
+    impl_agg: dict[str, dict[str, dict[str, float]]] = {}
+    dislike_map: dict[str, float] = {}
+    for b in behaviors:
+        iid = b["item_id"]
+        btype = b["behavior_type"]
+        ts_sec = _ts_to_seconds(b.get("created_at"))
+        if btype == "dislike":
+            if iid not in dislike_map or ts_sec > dislike_map[iid]:
+                dislike_map[iid] = ts_sec
+            continue
+        if btype not in ("pv", "fav", "cart", "buy"):
+            continue
+        slot = impl_agg.setdefault(iid, {}).setdefault(btype, {"eff": 0.0, "latest_ts": 0.0, "raw_cnt": 0.0})
+        eff = _pv_dwell_factor(b.get("dwell_ms")) if btype == "pv" else 1.0
+        slot["eff"] += eff
+        slot["raw_cnt"] += 1.0
+        if ts_sec > slot["latest_ts"]:
+            slot["latest_ts"] = ts_sec
+
+    # 兼容历史 interactions 中的收藏/旧购买记录（若 user_behaviors 尚无同类事件）
+    for iid, leg in legacy_fav_buy_map.items():
+        if leg["is_fav"] and "fav" not in impl_agg.get(iid, {}):
+            impl_agg.setdefault(iid, {})["fav"] = {"eff": 1.0, "latest_ts": leg["ts"], "raw_cnt": 1.0}
+        if leg["is_purchase"] and "buy" not in impl_agg.get(iid, {}):
+            impl_agg.setdefault(iid, {})["buy"] = {"eff": 1.0, "latest_ts": leg["ts"], "raw_cnt": 1.0}
+
+    # 合并云端未结算购物车强意图
+    for iid, crow in cart_map.items():
+        ts_sec = _ts_to_seconds(crow.get("updated_at"))
+        slot = impl_agg.setdefault(iid, {}).setdefault("cart", {"eff": 0.0, "latest_ts": 0.0, "raw_cnt": 0.0})
+        if slot["eff"] < 1.0:
+            slot["eff"] = 1.0
+            slot["raw_cnt"] = max(1.0, slot["raw_cnt"])
+        if ts_sec > slot["latest_ts"]:
+            slot["latest_ts"] = ts_sec
+
+    # 3. 负反馈护栏优先权：显式差评或有效 dislike 覆盖同商品正向信号
+    negatives: list[dict] = []
+    neg_item_ids: set[str] = set()
+    dislike_count = 0
+    for iid, d_ts in dislike_map.items():
+        # 检查是否有晚于 dislike 的主动正向行为（允许用户重新喜欢）
+        latest_pos_ts = 0.0
+        if iid in explicit_pos_map:
+            latest_pos_ts = max(latest_pos_ts, explicit_pos_map[iid]["ts"])
+        for binfo in impl_agg.get(iid, {}).values():
+            latest_pos_ts = max(latest_pos_ts, binfo["latest_ts"])
+        if d_ts >= latest_pos_ts:
+            neg_item_ids.add(iid)
+            dislike_count += 1
+            negatives.append({
+                "item_id": iid,
+                "source": "dislike",
+                "rating": 1.0,
+                "ts": d_ts,
+            })
+
+    for iid, ninfo in explicit_neg_map.items():
+        if iid not in neg_item_ids:
+            neg_item_ids.add(iid)
+            negatives.append(ninfo)
+    negatives.sort(key=lambda x: x["ts"], reverse=True)
+    negatives = negatives[:20]
+
+    # 从正向池剥离已被负反馈覆盖的商品
+    for nid in neg_item_ids:
+        explicit_pos_map.pop(nid, None)
+        impl_agg.pop(nid, None)
+
+    pos_item_ids = list(dict.fromkeys(list(explicit_pos_map.keys()) + list(impl_agg.keys())))
 
     # ---------------- 冷启动分支 ----------------
-    if not positives_all:
+    if not pos_item_ids:
         seen_ids = set(interacted)
         seen_canon: set[str] = set()
         if prefs:
@@ -479,6 +653,12 @@ def recommend_for_user(
                     "weights_source": weights_source,
                     "exploration_count": len(explore_rows),
                     "neg_suppressed_count": len(negatives),
+                    "dislike_suppressed_count": dislike_count,
+                    "explicit_seed_count": 0,
+                    "implicit_seed_count": 0,
+                    "cart_seed_count": 0,
+                    "session_boost_active": False,
+                    "behavior_weights": b_weights,
                 },
             }
 
@@ -526,80 +706,193 @@ def recommend_for_user(
                 "weights_source": weights_source,
                 "exploration_count": len(explore_items),
                 "neg_suppressed_count": len(negatives),
+                "dislike_suppressed_count": dislike_count,
+                "explicit_seed_count": 0,
+                "implicit_seed_count": 0,
+                "cart_seed_count": 0,
+                "session_boost_active": False,
+                "behavior_weights": b_weights,
             },
         }
 
-    # ---------------- 个性化两阶段推荐分支 ----------------
-    pos_seeds = positives_all[:HISTORY_WINDOW]
-    profile_ids = [h["item_id"] for h in positives_all[:40]] + [h["item_id"] for h in negatives]
-    hist_prods = _fetch_products_map(cur, list(dict.fromkeys(profile_ids)))
-
-    # 1) 时间衰减模式判断（真实时间差指数衰减 + 长短期融合；时间戳几乎相同时平滑退化序列衰减）
-    ts_secs = [_ts_to_seconds(h.get("timestamp")) for h in pos_seeds if h.get("timestamp") is not None]
-    t_ref = max(ts_secs) if ts_secs else time.time()
-    t_min = min(ts_secs) if ts_secs else t_ref
+    # ---------------- 个性化双轨融合两阶段推荐分支 ----------------
+    now_sec = time.time()
+    all_pos_ts: list[float] = []
+    for iid in pos_item_ids:
+        if iid in explicit_pos_map and explicit_pos_map[iid]["ts"] > 0:
+            all_pos_ts.append(explicit_pos_map[iid]["ts"])
+        for binfo in impl_agg.get(iid, {}).values():
+            if binfo["latest_ts"] > 0:
+                all_pos_ts.append(binfo["latest_ts"])
+    t_ref = max(all_pos_ts) if all_pos_ts else now_sec
+    t_min = min(all_pos_ts) if all_pos_ts else t_ref
     span_days = (t_ref - t_min) / 86400.0
-    use_seq_fallback = len(pos_seeds) > 1 and span_days < 0.001
+    use_seq_fallback = len(pos_item_ids) > 1 and span_days < 0.001
 
     short_hl = max(1.0, model["short_half_life_days"])
     long_hl = max(7.0, model["long_half_life_days"])
     w_short = model["short_weight"]
     w_long = model["long_weight"]
 
-    seed_weights: list[tuple[dict, float, float, float]] = []
-    for idx, h in enumerate(pos_seeds):
+    def _decay_pair(ts_val: float, seq_idx: int) -> tuple[float, float]:
         if use_seq_fallback:
-            d_short = 0.85 ** idx
-            d_long = 0.97 ** idx
+            d_s = 0.85 ** seq_idx
+            d_l = 0.97 ** seq_idx
         else:
-            dt_days = max(0.0, (t_ref - _ts_to_seconds(h.get("timestamp"))) / 86400.0)
-            d_short = math.exp(-math.log(2.0) * dt_days / short_hl)
-            d_long = math.exp(-math.log(2.0) * dt_days / long_hl)
-        time_w = w_short * d_short + w_long * d_long
-        short_ratio = (w_short * d_short) / max(time_w, 1e-9)
-        pref_w = 5.0 if (h["is_fav"] or h["action_type"] == "purchase") else float(h["rating"] or 4.0)
-        seed_weights.append((h, time_w, short_ratio, pref_w))
+            dt_days = max(0.0, (t_ref - ts_val) / 86400.0)
+            d_s = math.exp(-math.log(2.0) * dt_days / short_hl)
+            d_l = math.exp(-math.log(2.0) * dt_days / long_hl)
+        tw = w_short * d_s + w_long * d_l
+        sr = (w_short * d_s) / max(tw, 1e-9)
+        return tw, sr
 
-    # 2) 用户价格带、品类、品牌画像（含负反馈降权）
-    median_price, price_spread = _compute_price_profile(positives_all[:40], hist_prods)
+    # 计算每个正向商品的双轨综合种子权重
+    item_latest_ts: dict[str, float] = {}
+    for iid in pos_item_ids:
+        ts_cands = []
+        if iid in explicit_pos_map:
+            ts_cands.append(explicit_pos_map[iid]["ts"])
+        for binfo in impl_agg.get(iid, {}).values():
+            ts_cands.append(binfo["latest_ts"])
+        item_latest_ts[iid] = max(ts_cands) if ts_cands else 0.0
+
+    pos_sorted_ids = sorted(pos_item_ids, key=lambda x: item_latest_ts[x], reverse=True)
+    session_boost_active = False
+    unified_seeds: list[dict] = []
+    explicit_seed_count = 0
+    implicit_seed_count = 0
+    cart_seed_count = 0
+
+    for idx, iid in enumerate(pos_sorted_ids[:40]):
+        exp_info = explicit_pos_map.get(iid)
+        impl_types = impl_agg.get(iid, {})
+
+        s_exp = 0.0
+        exp_short_ratio = 0.5
+        if exp_info:
+            tw_e, sr_e = _decay_pair(exp_info["ts"], idx)
+            s_exp = _explicit_rating_strength(exp_info["rating"]) * tw_e
+            exp_short_ratio = sr_e
+
+        s_impl = 0.0
+        best_btype = None
+        best_bscore = -1.0
+        impl_short_num = 0.0
+        is_session_hit = False
+        for btype, binfo in impl_types.items():
+            wb = b_weights.get(btype, 1.0)
+            if wb <= 0:
+                continue
+            tw_b, sr_b = _decay_pair(binfo["latest_ts"], idx)
+            # 30 分钟实时会话脉冲（针对 pv / fav / cart）
+            age_now = max(0.0, now_sec - binfo["latest_ts"]) if binfo["latest_ts"] > 0 else 1e9
+            sess_mult = SESSION_BOOST_MULT if (btype in ("pv", "fav", "cart") and age_now <= SESSION_WINDOW_SECONDS) else 1.0
+            if sess_mult > 1.0:
+                is_session_hit = True
+            # 未结算购物车强促单加成
+            cart_mult = CART_UNPAID_BOOST_MULT if (btype == "cart" and iid in cart_map) else 1.0
+            part = wb * math.log1p(binfo["eff"]) * tw_b * sess_mult * cart_mult
+            s_impl += part
+            impl_short_num += part * (1.0 if sess_mult > 1.0 else sr_b)
+            if part > best_bscore:
+                best_bscore = part
+                best_btype = btype
+
+        if is_session_hit:
+            session_boost_active = True
+
+        # 双轨融合：避免重复叠加失真，同时奖励“显式好评 + 隐式强意图”共识种子
+        if s_exp > 0 and s_impl > 0:
+            total_w = max(s_exp, s_impl) + 0.35 * min(s_exp, s_impl)
+            impl_sr = impl_short_num / max(s_impl, 1e-9)
+            short_ratio = (s_exp * exp_short_ratio + s_impl * impl_sr) / max(s_exp + s_impl, 1e-9)
+        elif s_impl > 0:
+            total_w = s_impl
+            short_ratio = impl_short_num / max(s_impl, 1e-9)
+        else:
+            total_w = s_exp
+            short_ratio = exp_short_ratio
+
+        if total_w <= 1e-6:
+            continue
+
+        # 确定主导信号来源，用于生成精细化推荐理由
+        if iid in cart_map and s_impl >= s_exp * 0.6:
+            dominant_signal = "cart"
+        elif best_btype and (s_impl >= s_exp or is_session_hit):
+            dominant_signal = best_btype
+        elif exp_info:
+            dominant_signal = "rate"
+        else:
+            dominant_signal = best_btype or "pv"
+
+        if exp_info:
+            explicit_seed_count += 1
+        if impl_types:
+            implicit_seed_count += 1
+        if iid in cart_map or "cart" in impl_types:
+            cart_seed_count += 1
+
+        unified_seeds.append({
+            "item_id": iid,
+            "weight": total_w,
+            "short_ratio": min(1.0, max(0.0, short_ratio)),
+            "signal": dominant_signal,
+            "rating": exp_info["rating"] if exp_info else None,
+            "is_session": is_session_hit,
+            "ts": item_latest_ts[iid],
+        })
+
+    # 按综合权重与时效择优取前 HISTORY_WINDOW 颗主召回种子
+    pos_seeds = sorted(unified_seeds, key=lambda x: (x["is_session"], x["weight"]), reverse=True)[:HISTORY_WINDOW]
+    profile_ids = [s["item_id"] for s in unified_seeds] + [n["item_id"] for n in negatives]
+    hist_prods = _fetch_products_map(cur, list(dict.fromkeys(profile_ids)))
+
+    # 4) 用户价格带、品类、品牌画像（含双通道负反馈降权）
+    median_price, price_spread = _compute_price_profile(unified_seeds, hist_prods)
     cat_score: dict[str, float] = {}
     brand_score: dict[str, float] = {}
-    for idx, h in enumerate(positives_all[:40]):
-        p = hist_prods.get(h["item_id"])
+    for s in unified_seeds:
+        p = hist_prods.get(s["item_id"])
         if not p:
             continue
-        w = (0.94 ** idx) * (1.2 if (h["is_fav"] or h["action_type"] == "purchase") else 1.0)
+        w = s["weight"]
         if p.get("sub_category"):
             cat_score[p["sub_category"]] = cat_score.get(p["sub_category"], 0.0) + w
         if p.get("brand"):
             brand_score[p["brand"]] = brand_score.get(p["brand"], 0.0) + w
 
     for c in prefs:
-        cat_score[c] = cat_score.get(c, 0.0) + 0.8
+        cat_score[c] = cat_score.get(c, 0.0) + 1.2
 
     neg_cats: set[str] = set()
     neg_brands: set[str] = set()
-    for h in negatives:
-        p = hist_prods.get(h["item_id"])
+    for n in negatives:
+        p = hist_prods.get(n["item_id"])
         if not p:
             continue
-        pen = max(0.5, 3.0 - float(h["rating"])) * 0.65
+        if n["source"] == "dislike":
+            dt_days = max(0.0, (now_sec - n["ts"]) / 86400.0) if n["ts"] > 0 else 0.0
+            decay_7d = math.exp(-math.log(2.0) * dt_days / DISLIKE_HALF_LIFE_DAYS)
+            pen = 1.6 * decay_7d
+        else:
+            pen = max(0.5, 3.0 - float(n["rating"])) * 0.85
         if p.get("sub_category"):
             c = p["sub_category"]
-            cat_score[c] = cat_score.get(c, 0.0) - pen
+            cat_score[c] = cat_score.get(c, 0.0) - pen * 0.75
             if cat_score[c] < 0:
                 neg_cats.add(c)
         if p.get("brand"):
             b = p["brand"]
-            brand_score[b] = brand_score.get(b, 0.0) - pen * 1.2
+            brand_score[b] = brand_score.get(b, 0.0) - pen * 1.35
             if brand_score[b] < 0:
                 neg_brands.add(b)
 
     max_cat = max([v for v in cat_score.values() if v > 0], default=1.0) or 1.0
     max_brand = max([v for v in brand_score.values() if v > 0], default=1.0) or 1.0
 
-    # 3) Stage-1 多路召回（相似邻居 + 负反馈邻居抑制 + 偏好分类/品牌补充）
-    sim_ids = list(dict.fromkeys([h["item_id"] for h in pos_seeds] + [h["item_id"] for h in negatives]))
+    # 5) Stage-1 多路召回（双轨相似邻居 + 双通道负反馈邻居抑制 + 偏好分类/品牌补充）
+    sim_ids = list(dict.fromkeys([s["item_id"] for s in pos_seeds] + [n["item_id"] for n in negatives]))
     cur.execute(
         "SELECT s.item_id, s.similar_items, p.title, COALESCE(p.title_zh, p.title) AS title_zh "
         "FROM item_similarity s JOIN products p ON p.item_id = s.item_id WHERE s.item_id = ANY(%s)",
@@ -612,8 +905,8 @@ def recommend_for_user(
     cf_backed: set[str] = set()
     best_src: dict[str, tuple[float, dict, str, str]] = {}
 
-    for h, time_w, short_ratio, pref_w in seed_weights:
-        entry = sim_map.get(h["item_id"])
+    for seed in pos_seeds:
+        entry = sim_map.get(seed["item_id"])
         if not entry:
             continue
         for s in entry["similar_items"] or []:
@@ -621,24 +914,28 @@ def recommend_for_user(
             if not j or j in interacted:
                 continue
             sim_val = float(s.get("score") or 0.0)
-            contrib = pref_w * sim_val * time_w
+            contrib = seed["weight"] * sim_val
             recall_raw[j] = recall_raw.get(j, 0.0) + contrib
-            short_contrib[j] = short_contrib.get(j, 0.0) + contrib * short_ratio
+            short_contrib[j] = short_contrib.get(j, 0.0) + contrib * seed["short_ratio"]
             cf_backed.add(j)
             if j not in best_src or contrib > best_src[j][0]:
-                best_src[j] = (contrib, h, entry["title_zh"], entry["title"])
+                best_src[j] = (contrib, seed, entry["title_zh"], entry["title"])
 
     neg_penalties: dict[str, float] = {}
-    for h in negatives:
-        entry = sim_map.get(h["item_id"])
+    for n in negatives:
+        entry = sim_map.get(n["item_id"])
         if not entry:
             continue
-        neg_w = max(0.5, 3.0 - float(h["rating"]))
+        if n["source"] == "dislike":
+            dt_days = max(0.0, (now_sec - n["ts"]) / 86400.0) if n["ts"] > 0 else 0.0
+            neg_w = 2.2 * math.exp(-math.log(2.0) * dt_days / DISLIKE_HALF_LIFE_DAYS)
+        else:
+            neg_w = max(0.5, 3.0 - float(n["rating"]))
         for s in entry["similar_items"] or []:
             j = s.get("item_id")
             if not j or j in interacted:
                 continue
-            pen = neg_w * float(s.get("score") or 0.0) * 0.85
+            pen = neg_w * float(s.get("score") or 0.0) * 0.90
             neg_penalties[j] = neg_penalties.get(j, 0.0) + pen
 
     for j, pen in neg_penalties.items():
@@ -681,7 +978,7 @@ def recommend_for_user(
         if len(candidate_ids) >= STAGE1_LIMIT:
             break
 
-    # 4) Stage-2 精排（8 维特征 + ranker_weights.json）
+    # 6) Stage-2 精排（8 维特征 + ranker_weights.json + 口碑与负反馈护栏）
     max_recall = max((recall_raw.get(j, 0.0) for j in candidate_ids), default=1.0) or 1.0
     scored_candidates: list[dict] = []
     for j in candidate_ids:
@@ -715,37 +1012,52 @@ def recommend_for_user(
 
         feats = [f_recall, f_hot, f_rating_conf, f_price, max(0.0, f_cat), max(0.0, f_brand), f_short, f_cf]
         s2_score = _stage2_score(feats, model)
-        # 对负反馈品牌/子分类施加轻度惩罚
+        # 对负反馈品牌/子分类及相似邻居施加护栏降权
         if f_brand < 0:
-            s2_score *= 0.72
+            s2_score *= 0.68
         if f_cat < 0:
             s2_score *= 0.85
         if j in neg_penalties:
-            s2_score *= max(0.55, 1.0 - min(0.45, neg_penalties[j] * 0.15))
+            s2_score *= max(0.50, 1.0 - min(0.50, neg_penalties[j] * 0.18))
 
+        sig_type = None
         if j in best_src:
-            _, h_src, src_zh, src_en = best_src[j]
-            if h_src["is_fav"]:
-                reason = f"💡 因为您收藏了「{_short_title(src_zh, 20)}」"
-                reason_en = f"💡 因为您收藏了「{_short_title(src_en, 22)}」"
-            elif h_src["action_type"] == "purchase":
+            _, s_src, src_zh, src_en = best_src[j]
+            sig_type = s_src["signal"]
+            if sig_type == "cart":
+                reason = f"🛒 与您购物车中的「{_short_title(src_zh, 18)}」相似精选"
+                reason_en = f"🛒 与您购物车中的「{_short_title(src_en, 20)}」相似精选"
+            elif sig_type == "pv":
+                reason = f"👀 因为您刚刚浏览了「{_short_title(src_zh, 18)}」"
+                reason_en = f"👀 因为您刚刚浏览了「{_short_title(src_en, 20)}」"
+            elif sig_type == "fav":
+                reason = f"💖 因为您收藏了「{_short_title(src_zh, 20)}」"
+                reason_en = f"💖 因为您收藏了「{_short_title(src_en, 22)}」"
+            elif sig_type == "buy":
                 reason = f"🛍️ 基于您购买的「{_short_title(src_zh, 20)}」为您搭配"
                 reason_en = f"🛍️ 基于您购买的「{_short_title(src_en, 22)}」为您搭配"
             else:
-                reason = f"💡 因为您给「{_short_title(src_zh, 20)}」打了 {h_src['rating']:g} 星"
-                reason_en = f"💡 因为您给「{_short_title(src_en, 22)}」打了 {h_src['rating']:g} 星"
-            based_on_id = h_src["item_id"]
+                rating_v = s_src.get("rating") or 5.0
+                reason = f"⭐ 因为您给「{_short_title(src_zh, 20)}」打了 {rating_v:g} 星"
+                reason_en = f"⭐ 因为您给「{_short_title(src_en, 22)}」打了 {rating_v:g} 星"
+            based_on_id = s_src["item_id"]
         else:
             reason = REASON_PREF_FILL.format(cat=cat) if cat else REASON_FILL
             reason_en = reason
             based_on_id = None
 
         reason_tags: list[str] = []
+        if sig_type == "cart":
+            reason_tags.append("加购意图")
+        elif sig_type == "pv":
+            reason_tags.append("实时浏览")
+        elif sig_type == "buy":
+            reason_tags.append("已购搭配")
         if f_cf > 0.5 and f_recall >= 0.40:
             reason_tags.append("强相似匹配")
         elif f_cf > 0.5:
             reason_tags.append("相似关联")
-        if f_short >= 0.52 and f_cf > 0.5:
+        if f_short >= 0.52 and f_cf > 0.5 and "实时浏览" not in reason_tags:
             reason_tags.append("近期兴趣")
         if median_price is not None and f_price >= 0.72:
             reason_tags.append("价格契合")
@@ -764,13 +1076,14 @@ def recommend_for_user(
             "rank_stage": "stage2_mmr",
             "rec_score": round(s2_score, 4),
             "based_on_item_id": based_on_id,
+            "signal_type": sig_type,
             "_stage2_score": s2_score,
             "_canon": canonical_title(p["title"]) or j,
             "_tokens": _title_tokens(p["title"]),
         })
 
-    # 5) MMR 多样性重排 + 品牌/子分类打散 + 同款规格去重
-    is_sparse = len(positives_all) < 10
+    # 7) MMR 多样性重排 + 品牌/子分类打散 + 同款规格去重
+    is_sparse = len(unified_seeds) < 10
     if is_sparse and limit >= 5 and exploration_rate > 0:
         n_explore = max(1, round(limit * exploration_rate))
     elif limit >= 10 and exploration_rate > 0:
@@ -823,7 +1136,7 @@ def recommend_for_user(
         chosen.pop("_tokens", None)
         selected_main.append(chosen)
 
-    # 6) Thompson Sampling 高潜力探索混入
+    # 8) Thompson Sampling 高潜力探索混入
     used_ids = interacted | {it["item_id"] for it in selected_main}
     explore_items: list[dict] = []
     if n_explore > 0:
@@ -850,7 +1163,7 @@ def recommend_for_user(
 
     items = _interleave_exploration(selected_main, explore_items, limit)
 
-    # 7) 兜底补齐（防止超稀疏长尾商品无邻居）
+    # 9) 兜底补齐（防止超稀疏长尾商品无邻居）
     if len(items) < limit and prefs:
         exclude = interacted | {it["item_id"] for it in items}
         for p in fetch_pref_hot_items(cur, prefs, limit - len(items), exclude):
@@ -878,16 +1191,22 @@ def recommend_for_user(
         "cold_start_strategy": None,
         "preferred_categories": prefs,
         "user_id": user_id,
-        "based_on_count": len(positives_all),
+        "based_on_count": len(unified_seeds),
         "items": items[:limit],
         "pipeline_info": {
-            "mode": "two_stage_mmr",
+            "mode": "dual_track_two_stage_mmr",
             "weights_source": weights_source,
             "stage1_candidates": len(candidate_ids),
             "stage2_scored": len(scored_candidates),
             "mmr_lambda": mmr_lambda,
             "exploration_count": len(explore_items),
             "neg_suppressed_count": len(negatives),
+            "dislike_suppressed_count": dislike_count,
+            "explicit_seed_count": explicit_seed_count,
+            "implicit_seed_count": implicit_seed_count,
+            "cart_seed_count": cart_seed_count,
+            "session_boost_active": session_boost_active,
+            "behavior_weights": b_weights,
             "time_decay_mode": "sequence_fallback" if use_seq_fallback else "true_exp_short_long",
             "price_median": round(median_price, 2) if median_price is not None else None,
         },

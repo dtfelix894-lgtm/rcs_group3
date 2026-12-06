@@ -20,12 +20,24 @@
             <div class="flex items-center gap-2 flex-wrap">
               <span
                 class="px-2.5 py-0.5 rounded text-xs font-bold"
-                :class="labTab === 'data' ? 'bg-[#E6F4F7] text-[#007185]' : 'bg-[#E8F5E9] text-[#067D62]'"
+                :class="
+                  labTab === 'data'
+                    ? 'bg-[#E6F4F7] text-[#007185]'
+                    : labTab === 'eval'
+                    ? 'bg-[#E8F5E9] text-[#067D62]'
+                    : 'bg-[#FFF5EE] text-[#C7511F]'
+                "
               >
-                {{ labTab === 'data' ? 'Data Overview' : 'Offline Evaluation' }}
+                {{ labTab === 'data' ? 'Data Overview' : labTab === 'eval' ? 'Offline Evaluation' : 'Dual-Track Behavior Lab' }}
               </span>
               <h2 class="text-xl font-bold text-[#0F1111]">
-                {{ labTab === 'data' ? '推荐数据全景看板' : '推荐算法离线评测与在线链路看板' }}
+                {{
+                  labTab === 'data'
+                    ? '推荐数据全景看板'
+                    : labTab === 'eval'
+                    ? '推荐算法离线评测与在线链路看板'
+                    : '实时多行为漏斗与权重调优实验室 (v3.0)'
+                }}
               </h2>
             </div>
             <p v-if="labTab === 'data'" class="text-xs text-[#565959] mt-1">
@@ -41,10 +53,21 @@
                 ↻ 重新统计
               </button>
             </p>
-            <p v-else class="text-xs text-[#565959] mt-1">
+            <p v-else-if="labTab === 'eval'" class="text-xs text-[#565959] mt-1">
               评测协议：<b>Leave-Last-One-Out (留一法)</b> · 严格剔除测试样本重训（零数据泄露） · 评测时间：{{
                 metricsData.evaluated_at || '最新预计算'
               }}
+            </p>
+            <p v-else class="text-xs text-[#565959] mt-1">
+              当前视角：<b>{{ currentUserId }}</b> · 融合隐式多行为（对数阻尼 + 停留置信 + 30min 会话脉冲）与显式评分护栏
+              <button
+                type="button"
+                @click="loadBehaviorSummary()"
+                :disabled="behaviorLoading"
+                class="ml-1 text-[#007185] hover:text-[#C7511F] font-medium disabled:opacity-50"
+              >
+                ↻ 刷新漏斗
+              </button>
             </p>
           </div>
 
@@ -63,7 +86,7 @@
         </div>
 
         <!-- Tab 切换 -->
-        <div class="mt-4 inline-flex bg-[#F0F2F2] rounded p-1 text-sm font-semibold">
+        <div class="mt-4 inline-flex flex-wrap bg-[#F0F2F2] rounded p-1 text-sm font-semibold gap-1">
           <button
             type="button"
             @click="switchTab('data')"
@@ -79,6 +102,14 @@
             :class="labTab === 'eval' ? 'bg-white text-[#067D62] shadow-sm' : 'text-[#565959] hover:text-[#0F1111]'"
           >
             📊 算法评测 & 雷达图
+          </button>
+          <button
+            type="button"
+            @click="switchTab('behavior')"
+            class="px-4 py-1.5 rounded transition"
+            :class="labTab === 'behavior' ? 'bg-white text-[#C7511F] shadow-sm' : 'text-[#565959] hover:text-[#0F1111]'"
+          >
+            ⚡ 实时行为漏斗 & 权重
           </button>
         </div>
 
@@ -399,7 +430,7 @@
         </div>
 
         <!-- ============ 算法评测 ============ -->
-        <div v-else class="mt-5">
+        <div v-else-if="labTab === 'eval'" class="mt-5">
           <div v-if="metricsLoading" class="py-16 text-center text-[#565959]">正在加载评测实验数据…</div>
           <div
             v-else-if="metricsError && !metricsRowsForK.length"
@@ -573,6 +604,200 @@
             </div>
           </div>
         </div>
+
+        <!-- ============ 实时行为漏斗与权重调优 (v3.0) ============ -->
+        <div v-else class="mt-5 space-y-5">
+          <!-- 当前账号行为漏斗 KPI -->
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <div class="p-3 rounded-[4px] bg-[#EEF8FA] border border-[#BEE3EC]">
+              <div class="text-[11px] text-[#00667A]">👀 详情浏览 (pv)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.funnel?.pv ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">
+                有效(≥3s) {{ behaviorSummary.funnel?.effective_pv ?? 0 }} · 均 {{ ((behaviorSummary.avg_pv_dwell_ms || 0) / 1000).toFixed(1) }}s
+              </div>
+            </div>
+            <div class="p-3 rounded-[4px] bg-[#FFF0F4] border border-[#F7C6D6]">
+              <div class="text-[11px] text-[#A61B4D]">💖 收藏 (fav)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.funnel?.fav ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">心愿单隐式意图</div>
+            </div>
+            <div class="p-3 rounded-[4px] bg-[#FFF7E6] border border-[#F5D29A]">
+              <div class="text-[11px] text-[#9A4B00]">🛒 加购 (cart)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.funnel?.cart ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">未结算享 1.25× 加成</div>
+            </div>
+            <div class="p-3 rounded-[4px] bg-[#EDF9F4] border border-[#BCE5D4]">
+              <div class="text-[11px] text-[#066B53]">🛍️ 购买 (buy)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.funnel?.buy ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">不污染显式评分</div>
+            </div>
+            <div class="p-3 rounded-[4px] bg-[#FEF2F2] border border-[#FECACA]">
+              <div class="text-[11px] text-[#B91C1C]">✕ 不感兴趣 (dislike)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.funnel?.dislike ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">本体屏蔽 + 7天降权</div>
+            </div>
+            <div class="p-3 rounded-[4px] bg-[#F7F7F7] border border-[#D5D9D9]">
+              <div class="text-[11px] text-[#565959]">⭐ 显式评分 (rate)</div>
+              <div class="text-lg font-bold text-[#0F1111] mt-0.5">{{ behaviorSummary.explicit_rating_count ?? 0 }}</div>
+              <div class="text-[10px] text-[#565959]">口碑与低分避雷底座</div>
+            </div>
+          </div>
+
+          <!-- 实时行为权重调优器 -->
+          <div class="p-4 rounded-[4px] border border-[#D5D9D9] bg-[#FAFAFA] space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="text-sm font-bold text-[#0F1111]">🎛️ 隐式行为权重在线调优器</div>
+                <div class="text-[11px] text-[#565959]">
+                  公式：S_impl(u,i) = Σ w_b · ln(1 + eff_count) · TimeDecay(14d/180d) · SessionBoost(30min)
+                </div>
+              </div>
+              <div class="flex flex-wrap gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  @click="applyWeightPreset(1.0, 2.0, 3.0, 4.0, false)"
+                  class="px-2.5 py-1 rounded border border-[#D5D9D9] bg-white hover:bg-[#F0F2F2]"
+                >
+                  默认漏斗 (1/2/3/4)
+                </button>
+                <button
+                  type="button"
+                  @click="applyWeightPreset(0.5, 2.0, 5.0, 4.0, true)"
+                  class="px-2.5 py-1 rounded border border-[#F5D29A] bg-[#FFF7E6] hover:bg-[#FFEDD0] text-[#9A4B00]"
+                >
+                  加购促单优先 (0.5/2/5/4)
+                </button>
+                <button
+                  type="button"
+                  @click="applyWeightPreset(1.0, 1.0, 1.0, 1.0, true)"
+                  class="px-2.5 py-1 rounded border border-[#D5D9D9] bg-white hover:bg-[#F0F2F2]"
+                >
+                  等权二值基线 (1/1/1/1)
+                </button>
+              </div>
+            </div>
+
+            <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <label class="bg-white p-3 rounded border border-[#E7E7E7] block">
+                <div class="flex justify-between font-medium">
+                  <span>👀 浏览 (w_pv)</span>
+                  <span class="font-mono text-[#007185]">{{ Number(customBehaviorWeights.pv).toFixed(1) }}</span>
+                </div>
+                <input v-model.number="customBehaviorWeights.pv" type="range" min="0" max="8" step="0.5" class="w-full mt-2 accent-[#007185]" />
+              </label>
+              <label class="bg-white p-3 rounded border border-[#E7E7E7] block">
+                <div class="flex justify-between font-medium">
+                  <span>💖 收藏 (w_fav)</span>
+                  <span class="font-mono text-[#A61B4D]">{{ Number(customBehaviorWeights.fav).toFixed(1) }}</span>
+                </div>
+                <input v-model.number="customBehaviorWeights.fav" type="range" min="0" max="8" step="0.5" class="w-full mt-2 accent-[#A61B4D]" />
+              </label>
+              <label class="bg-white p-3 rounded border border-[#E7E7E7] block">
+                <div class="flex justify-between font-medium">
+                  <span>🛒 加购 (w_cart)</span>
+                  <span class="font-mono text-[#9A4B00]">{{ Number(customBehaviorWeights.cart).toFixed(1) }}</span>
+                </div>
+                <input v-model.number="customBehaviorWeights.cart" type="range" min="0" max="8" step="0.5" class="w-full mt-2 accent-[#DE7921]" />
+              </label>
+              <label class="bg-white p-3 rounded border border-[#E7E7E7] block">
+                <div class="flex justify-between font-medium">
+                  <span>🛍️ 购买 (w_buy)</span>
+                  <span class="font-mono text-[#066B53]">{{ Number(customBehaviorWeights.buy).toFixed(1) }}</span>
+                </div>
+                <input v-model.number="customBehaviorWeights.buy" type="range" min="0" max="8" step="0.5" class="w-full mt-2 accent-[#067D62]" />
+              </label>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="text-[11px] text-[#565959]">
+                全站实时行为累计：<b>{{ dashboard.behaviors?.total ?? 0 }}</b> 条
+                （活跃 {{ dashboard.behaviors?.active_users ?? 0 }} 人 · 有效浏览率 {{ pct(dashboard.behaviors?.effective_pv_ratio || 0) }}）
+              </div>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  @click="resetCustomWeights()"
+                  class="px-3 py-1.5 rounded-[4px] border border-[#D5D9D9] bg-white hover:bg-[#F0F2F2] text-xs"
+                >
+                  恢复默认
+                </button>
+                <button
+                  type="button"
+                  @click="applyCustomWeightsNow()"
+                  :disabled="recLoading"
+                  class="amz-btn-yellow px-4 py-1.5 rounded-[4px] text-xs font-semibold disabled:opacity-50"
+                >
+                  {{ recLoading ? '重算中…' : '应用权重并刷新推荐预览' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 实时推荐结果预览 & 最近行为流 -->
+          <div class="grid lg:grid-cols-2 gap-4">
+            <div class="p-4 rounded-[4px] border border-[#D5D9D9] bg-white">
+              <div class="flex items-center justify-between mb-2">
+                <div class="text-sm font-bold text-[#0F1111]">当前 Top-6 推荐实时预览</div>
+                <span class="text-[11px] text-[#565959]">
+                  {{ rec.is_cold_start ? '冷启动模式' : `双轨融合 · ${rec.based_on_count} 信号` }}
+                </span>
+              </div>
+              <div v-if="rec.items?.length" class="divide-y divide-[#F0F2F2] text-xs">
+                <div
+                  v-for="(it, idx) in rec.items.slice(0, 6)"
+                  :key="'prev-' + it.item_id"
+                  @click="goProduct(it.item_id)"
+                  class="py-2 flex items-start justify-between gap-2 cursor-pointer hover:bg-[#F7FAFA] px-1.5 rounded"
+                >
+                  <div class="min-w-0">
+                    <div class="font-medium text-[#0F1111] truncate">
+                      <span class="text-[#565959] font-mono mr-1">#{{ idx + 1 }}</span>{{ primaryTitle(it) }}
+                    </div>
+                    <div class="text-[11px] text-[#007185] mt-0.5 truncate">{{ it.reason }}</div>
+                  </div>
+                  <span v-if="it.rec_score != null" class="font-mono text-[11px] text-[#067D62] shrink-0">
+                    {{ Number(it.rec_score).toFixed(3) }}
+                  </span>
+                </div>
+              </div>
+              <div v-else class="text-xs text-[#565959] py-6 text-center">暂无推荐数据</div>
+            </div>
+
+            <div class="p-4 rounded-[4px] border border-[#D5D9D9] bg-white">
+              <div class="flex items-center justify-between mb-2">
+                <div class="text-sm font-bold text-[#0F1111]">当前账号最近隐式行为流</div>
+                <span class="text-[11px] text-[#565959]">按时间倒序（最近 15 条）</span>
+              </div>
+              <div v-if="behaviorSummary.recent?.length" class="divide-y divide-[#F0F2F2] text-xs max-h-[260px] overflow-y-auto">
+                <div
+                  v-for="ev in behaviorSummary.recent"
+                  :key="'ev-' + ev.id"
+                  @click="goProduct(ev.item_id)"
+                  class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#F7FAFA] px-1.5 rounded"
+                >
+                  <div class="min-w-0 flex items-center gap-2">
+                    <span
+                      class="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                      :class="behaviorBadgeClass(ev.behavior_type)"
+                    >
+                      {{ behaviorLabel(ev.behavior_type) }}
+                    </span>
+                    <span class="truncate text-[#0F1111]">{{ ev.title_zh || ev.item_id }}</span>
+                  </div>
+                  <div class="text-[10px] text-[#565959] shrink-0 font-mono">
+                    <span v-if="ev.behavior_type === 'pv' && ev.dwell_ms > 0" class="mr-1.5">
+                      {{ (ev.dwell_ms / 1000).toFixed(1) }}s
+                    </span>
+                    {{ fmtTime(ev.created_at).slice(5) }}
+                  </div>
+                </div>
+              </div>
+              <div v-else class="text-xs text-[#565959] py-6 text-center">
+                当前账号暂无隐式行为记录；去点开商品详情或加入购物车后即可在此实时观测。
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </transition>
@@ -585,14 +810,20 @@ import * as echarts from 'echarts/core'
 import { GraphChart, RadarChart, ScatterChart } from 'echarts/charts'
 import { GridComponent, LegendComponent, RadarComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
-import { api } from '../api/client'
+import { api, apiUserBehaviorSummary } from '../api/client'
 import {
+  currentUserId,
+  customBehaviorWeights,
   fmtTime,
   labModalOpen,
   labTab,
+  loadRecommend,
   onImgError,
   primaryTitle,
+  rec,
+  recLoading,
   toast,
+  useCustomWeights,
 } from '../stores/appStore'
 
 echarts.use([
@@ -616,6 +847,16 @@ const metricsLoading = ref(false)
 const metricsError = ref('')
 const metricsData = reactive({ evaluated_at: '', eval_users: 2000, eligible_pool_users: 24389, metrics: [] })
 const selectedK = ref(10)
+const behaviorLoading = ref(false)
+const behaviorSummary = reactive({
+  funnel: { pv: 0, effective_pv: 0, fav: 0, cart: 0, buy: 0, dislike: 0 },
+  effective_pv_ratio: 0,
+  avg_pv_dwell_ms: 0,
+  explicit_rating_count: 0,
+  top_categories: [],
+  top_brands: [],
+  recent: [],
+})
 
 const bubbleChartRef = ref(null)
 const graphChartRef = ref(null)
@@ -995,12 +1236,67 @@ function switchTab(tab) {
     else renderBubbleChart()
     if (!simSample.value) loadSimSample()
     else renderGraphChart()
-  } else {
+  } else if (tab === 'eval') {
     bubbleChart = disposeChart(bubbleChart)
     graphChart = disposeChart(graphChart)
     loadMetrics()
     renderRadarChart()
+  } else {
+    bubbleChart = disposeChart(bubbleChart)
+    graphChart = disposeChart(graphChart)
+    radarChart = disposeChart(radarChart)
+    loadBehaviorSummary()
+    if (!dashboard.behaviors) loadDashboard()
   }
+}
+
+async function loadBehaviorSummary() {
+  if (behaviorLoading.value || !currentUserId.value) return
+  behaviorLoading.value = true
+  try {
+    const data = await apiUserBehaviorSummary(currentUserId.value, 30)
+    Object.assign(behaviorSummary, data)
+  } catch (e) {
+    toast('行为漏斗加载失败：' + (e.message || '网络异常'), 'error')
+  } finally {
+    behaviorLoading.value = false
+  }
+}
+
+function behaviorLabel(bt) {
+  const map = { pv: '浏览', fav: '收藏', cart: '加购', buy: '购买', dislike: '不感兴趣' }
+  return map[bt] || bt
+}
+
+function behaviorBadgeClass(bt) {
+  const map = {
+    pv: 'bg-[#EEF8FA] text-[#00667A]',
+    fav: 'bg-[#FFF0F4] text-[#A61B4D]',
+    cart: 'bg-[#FFF7E6] text-[#9A4B00]',
+    buy: 'bg-[#EDF9F4] text-[#066B53]',
+    dislike: 'bg-[#FEF2F2] text-[#B91C1C]',
+  }
+  return map[bt] || 'bg-[#F0F2F2] text-[#565959]'
+}
+
+function applyWeightPreset(pv, fav, cart, buy, enableCustom) {
+  customBehaviorWeights.pv = pv
+  customBehaviorWeights.fav = fav
+  customBehaviorWeights.cart = cart
+  customBehaviorWeights.buy = buy
+  useCustomWeights.value = enableCustom
+  loadRecommend()
+  toast(enableCustom ? `已应用权重预设 (${pv}/${fav}/${cart}/${buy}) 并刷新推荐` : '已恢复标准漏斗默认权重 (1/2/3/4)')
+}
+
+function applyCustomWeightsNow() {
+  useCustomWeights.value = true
+  loadRecommend()
+  toast('已应用自定义行为权重，推荐结果已实时重排')
+}
+
+function resetCustomWeights() {
+  applyWeightPreset(1.0, 2.0, 3.0, 4.0, false)
 }
 
 async function loadDashboard(refresh = false) {

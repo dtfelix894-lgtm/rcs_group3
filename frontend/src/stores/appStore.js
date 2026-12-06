@@ -9,7 +9,10 @@ import {
   apiGetAddresses,
   apiGetCart,
   apiPutCartItem,
+  apiReportBehavior,
+  apiReportBehaviorBeacon,
   apiSyncCart,
+  apiUndoDislike,
   apiUpdateAddress,
 } from '../api/client'
 
@@ -94,7 +97,31 @@ export const rec = reactive({
 })
 export const recLoading = ref(false)
 export const recError = ref('')
+export const recDirty = ref(false)
+export const customBehaviorWeights = reactive({
+  pv: 1.0,
+  fav: 2.0,
+  cart: 3.0,
+  buy: 4.0,
+})
+export const useCustomWeights = ref(false)
 let recToken = 0
+
+function getOrCreateSessionId() {
+  try {
+    const key = 'zhixuan_behavior_sid'
+    let sid = sessionStorage.getItem(key)
+    if (!sid) {
+      sid = 's_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8)
+      sessionStorage.setItem(key, sid)
+    }
+    return sid
+  } catch {
+    return 's_fallback'
+  }
+}
+
+export const behaviorSessionId = getOrCreateSessionId()
 
 export const cart = ref(
   (() => {
@@ -442,12 +469,85 @@ export const cartSubtotal = computed(() =>
 // ----------------------------------------------------------------------------
 // 工具函数
 // ----------------------------------------------------------------------------
-export function toast(msg, type = 'ok', ms = 3200) {
+export function dismissToast(id) {
+  toasts.value = toasts.value.filter((t) => t.id !== id)
+}
+
+export function toast(msg, type = 'ok', ms = 3200, action = null) {
   const id = ++toastSeq
-  toasts.value.push({ id, msg, type })
+  toasts.value.push({ id, msg, type, action })
   setTimeout(() => {
-    toasts.value = toasts.value.filter((t) => t.id !== id)
+    dismissToast(id)
   }, ms)
+  return id
+}
+
+export function trackBehavior(itemId, behaviorType, extra = {}) {
+  const uid = currentUserId.value
+  if (!uid || !itemId || !behaviorType) return Promise.resolve(null)
+  recDirty.value = true
+  return apiReportBehavior({
+    user_id: uid,
+    item_id: itemId,
+    behavior_type: behaviorType,
+    dwell_ms: Math.max(0, Math.round(Number(extra.dwell_ms) || 0)),
+    session_id: behaviorSessionId,
+    meta: extra.meta || {},
+  })
+    .then((res) => {
+      if (res && typeof res.interaction_count === 'number') {
+        setUserCount(res.interaction_count, uid)
+      }
+      return res
+    })
+    .catch(() => null)
+}
+
+export function trackBehaviorBeacon(itemId, behaviorType, extra = {}) {
+  const uid = currentUserId.value
+  if (!uid || !itemId || !behaviorType) return
+  recDirty.value = true
+  apiReportBehaviorBeacon({
+    user_id: uid,
+    item_id: itemId,
+    behavior_type: behaviorType,
+    dwell_ms: Math.max(0, Math.round(Number(extra.dwell_ms) || 0)),
+    session_id: behaviorSessionId,
+    meta: extra.meta || {},
+  })
+}
+
+export async function dismissRecommendedItem(item) {
+  if (!item?.item_id) return
+  const uid = currentUserId.value
+  const iid = item.item_id
+  const shortName = primaryTitle(item).slice(0, 18)
+  rec.items = (rec.items || []).filter((x) => x.item_id !== iid)
+  try {
+    await apiReportBehavior({
+      user_id: uid,
+      item_id: iid,
+      behavior_type: 'dislike',
+      session_id: behaviorSessionId,
+      meta: { source: 'home_rec_card', sub_category: item.sub_category || '', brand: item.brand || '' },
+    })
+    recDirty.value = true
+    toast(`已隐藏「${shortName}」，将减少同类/同品牌推荐`, 'ok', 5000, {
+      label: '撤销',
+      onClick: async () => {
+        try {
+          await apiUndoDislike(iid, uid)
+          toast('已撤销「不感兴趣」标记，正在恢复推荐')
+          loadRecommend()
+        } catch {
+          toast('撤销失败，请稍后重试', 'error')
+        }
+      },
+    })
+  } catch (e) {
+    toast('操作失败：' + (e.message || '请稍后重试'), 'error')
+    loadRecommend()
+  }
 }
 
 export function onImgError(e) {
@@ -711,10 +811,14 @@ export function addToCart(item, qty = 1) {
     })
   }
   persistCart()
+  recDirty.value = true
   if (authToken.value && authUser.value) {
     apiPutCartItem(item.item_id, nextQty).catch((e) => {
       if (e.status === 401) clearSession()
     })
+  } else {
+    // 非登录体验/冷启动账号也实时上报 cart 行为，驱动秒级加购意图推荐
+    trackBehavior(item.item_id, 'cart', { meta: { qty: nextQty, source: 'guest_cart' } })
   }
   toast(`已加入购物车：${primaryTitle(item).slice(0, 26)}${primaryTitle(item).length > 26 ? '…' : ''}`)
 }
@@ -887,15 +991,24 @@ export async function loadShowcase(force = false) {
   }
 }
 
-export async function loadRecommend() {
+export async function loadRecommend(weightOverrides = null) {
   const token = ++recToken
   const uid = currentUserId.value
   recLoading.value = true
   recError.value = ''
+  const params = new URLSearchParams({ limit: '12' })
+  const wSrc = weightOverrides || (useCustomWeights.value ? customBehaviorWeights : null)
+  if (wSrc) {
+    if (wSrc.pv != null) params.set('w_pv', String(wSrc.pv))
+    if (wSrc.fav != null) params.set('w_fav', String(wSrc.fav))
+    if (wSrc.cart != null) params.set('w_cart', String(wSrc.cart))
+    if (wSrc.buy != null) params.set('w_buy', String(wSrc.buy))
+  }
   try {
-    const data = await api(`/api/recommend/user/${encodeURIComponent(uid)}?limit=12`)
+    const data = await api(`/api/recommend/user/${encodeURIComponent(uid)}?${params}`)
     if (token !== recToken) return
     Object.assign(rec, data)
+    recDirty.value = false
   } catch (e) {
     if (token === recToken) {
       recError.value = e.message || '推荐加载失败'

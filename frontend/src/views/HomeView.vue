@@ -255,9 +255,11 @@
         :items="rec.items"
         :loading="recLoading"
         show-reason
+        show-dismiss
         show-add-cart
         more-to="/search?sort=hot"
         more-label="探索全部美妆"
+        @dismiss="dismissRecommendedItem"
       >
         <template #header-actions>
           <button
@@ -268,6 +270,45 @@
           >
             🎯 调整兴趣偏好
           </button>
+          <button
+            type="button"
+            @click="openLab('behavior')"
+            class="text-xs px-2.5 py-1 rounded-[4px] border border-[#D5D9D9] bg-[#F7F7F7] hover:bg-[#EAEDED] text-[#0F1111]"
+            title="查看实时多行为漏斗与权重调优面板"
+          >
+            🎛️ 意图权重
+          </button>
+          <button
+            type="button"
+            @click="loadRecommend()"
+            :disabled="recLoading"
+            class="text-xs px-2.5 py-1 rounded-[4px] border border-[#D5D9D9] bg-white hover:bg-[#F7F7F7] text-[#007185] disabled:opacity-50"
+          >
+            ↻ 刷新推荐
+          </button>
+        </template>
+
+        <template #banner>
+          <div
+            v-if="recIntentBanner"
+            class="mb-3 px-3 py-2 rounded-[4px] border text-xs flex flex-wrap items-center justify-between gap-2"
+            :class="
+              rec.pipeline_info?.session_boost_active
+                ? 'bg-[#EEF8FA] border-[#BEE3EC] text-[#005A6E]'
+                : 'bg-[#F7FAFA] border-[#E3ECEE] text-[#3B4B52]'
+            "
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-semibold">{{ recIntentBanner }}</span>
+              <span
+                v-if="useCustomWeights"
+                class="px-1.5 py-0.5 rounded bg-[#FFD814] text-[#0F1111] text-[10px] font-semibold"
+              >
+                自定义权重生效中
+              </span>
+            </div>
+            <span class="text-[11px] opacity-80">点击卡片右下角「✕ 不感兴趣」可即时避雷降权</span>
+          </div>
         </template>
       </ProductCarousel>
 
@@ -387,7 +428,7 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onMounted, ref } from 'vue'
 import PriceTag from '../components/PriceTag.vue'
 import ProductCarousel from '../components/ProductCarousel.vue'
 import StarRating from '../components/StarRating.vue'
@@ -395,6 +436,7 @@ import {
   authUser,
   CATEGORY_EMOJI,
   clearRecentlyViewed,
+  dismissRecommendedItem,
   hasBlockingModal,
   hotError,
   hotItems,
@@ -403,15 +445,18 @@ import {
   loadRecommend,
   loadShowcase,
   onImgError,
+  openLab,
   prefModalOpen,
   primaryTitle,
   rec,
+  recDirty,
   recError,
   recLoading,
   recentlyViewed,
   showcase,
   showcaseError,
   showcaseLoading,
+  useCustomWeights,
 } from '../stores/appStore'
 
 defineOptions({ name: 'HomeView' })
@@ -475,9 +520,27 @@ const recSubtitle = computed(() => {
     return `偏好冷启动 · 已为您优先匹配「${(rec.preferred_categories || []).join('、')}」高分热卖`
   }
   if (rec.is_cold_start) {
-    return '冷启动热销推荐 · 点开商品打 4~5 星或收藏即可触发个性化更新'
+    return '冷启动热销推荐 · 浏览商品详情、加入购物车或评分即可秒级开启千人千面'
   }
-  return `实时个性化 · 基于最近 ${rec.based_on_count} 条高分偏好（多路召回 + 两阶段精排 + MMR 重排）`
+  return `双轨实时个性化 · 基于 ${rec.based_on_count} 条融合信号（多路召回 + 8维精排 + MMR 重排）`
+})
+
+const recIntentBanner = computed(() => {
+  const pi = rec.pipeline_info
+  if (!pi || rec.is_cold_start) return ''
+  const parts = []
+  if (pi.implicit_seed_count > 0) parts.push(`${pi.implicit_seed_count} 项隐式行为(浏览/加购/收藏/购买)`)
+  if (pi.explicit_seed_count > 0) parts.push(`${pi.explicit_seed_count} 条显式评分`)
+  if (pi.dislike_suppressed_count > 0) parts.push(`已避雷屏蔽 ${pi.dislike_suppressed_count} 项不感兴趣`)
+  if (!parts.length) return ''
+  const prefix = pi.session_boost_active ? '⚡ 实时会话意图已激活：' : '🧭 双轨融合画像：'
+  return prefix + parts.join(' · ')
+})
+
+onActivated(() => {
+  if (recDirty.value) {
+    loadRecommend()
+  }
 })
 
 function nextSlide() {
